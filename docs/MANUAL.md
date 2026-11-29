@@ -224,7 +224,7 @@ count (the packets queued for it) once it listens; the performance screen shows 
 
 ## The three models (v1.9)
 
-Formation now has three ways to play the same two voices (A and B, crossfaded by the ALGORITHM knob) and the drums. Pick one with SELECT (one click from the performance screen: MODEL), knob 1. The sequencer keeps running when you switch, the new model starts on its bar. Each model keeps its own working state and its own presets: a saved slot remembers its model (a dot on its square in the slot screen: none FORMATION, one LANES, two DRIFT), and recalling a slot of another model takes you to that model. Sounds, effects, ENV, the drum kit, the scale, tempo and the A-B crossfade are shared pages (FX, ENV, GLO, HOME long press for DRUM) and are saved with each model.
+Formation now has three ways to play the same two voices (A and B, crossfaded by the ALGORITHM knob) and the drums. Pick one with SELECT (the last menu, six clicks from the performance screen: MODEL), knob 1. The sequencer keeps running when you switch, the new model starts on its bar. Each model keeps its own working state and its own presets: a saved slot remembers its model (a dot on its square in the slot screen: none FORMATION, one LANES, two DRIFT), and recalling a slot of another model takes you to that model. Sounds, effects, ENV, the drum kit, the scale, tempo and the A-B crossfade are shared pages (FX, ENV, GLO, HOME long press for DRUM) and are saved with each model.
 
 ### FORMATION
 As before.

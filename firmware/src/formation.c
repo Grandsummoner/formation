@@ -2698,7 +2698,7 @@ static uint32_t half_voice(int32_t h)           /* the voice a half is about: 0 
 }
 
 /* ---- the other screens: the menus (SELECT knob) with rows of label, value, bar */
-enum { V_PERF, V_MODEL, V_SCALE, V_COPY, V_CHAIN, V_SYS, V_SYS2, V_PAGE, V_SLOTS, V_IDLE };      /* (SELECT goes through V_MODEL .. V_SYS2 in this order) */
+enum { V_PERF, V_SCALE, V_COPY, V_CHAIN, V_SYS, V_SYS2, V_MODEL, V_PAGE, V_SLOTS, V_IDLE };      /* (SELECT goes through V_SCALE .. V_MODEL in this order: the menus keep their places, MODEL is the last) */
 static uint8_t view, view_drawn = 255;
 static uint8_t menu_pg, copy_act, copy_slot, chain_sel, save_mode, recall_mode, tr_view;
 static uint32_t tr_t0;
@@ -3842,7 +3842,7 @@ static void app_step(void)                      /* one pass of the main loop (a 
         int32_t n = e0 < 0 ? -e0 : e0, dir = e0 > 0 ? 1 : -1;                    /* (a fast turn can be a few detents) */
         if (n > 8) n = 8;
         if (cur_half >= 0) { while (n--) cur_half = half_step(cur_half, dir); page_auto = 0; }        /* SELECT goes through the pages of the group */
-        else { menu_pg = (uint8_t)clampi((int32_t)menu_pg + dir * n, 0, 6); tr_view = menu_pg ? (uint8_t)(V_MODEL + menu_pg - 1u) : 0; tr_t0 = fm1_ms; }   /* at home: the menus */
+        else { menu_pg = (uint8_t)clampi((int32_t)menu_pg + dir * n, 0, 6); tr_view = menu_pg ? (uint8_t)(V_SCALE + menu_pg - 1u) : 0; tr_t0 = fm1_ms; }   /* at home: the menus */
     }
     if (e1) { cell_t ab = {K_AB, 0}; cell_adj(ab, knob_delta(1, e1)); cell_overlay(ab); help_set(ab); dirty = 1; t_change = fm1_ms; }      /* the A-to-B crossfade, on every screen */
     if (e6) {
