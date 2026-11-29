@@ -217,7 +217,27 @@ count (the packets queued for it) once it listens; the performance screen shows 
 * Each reverb uses a few percent of the chip's time while it runs (it stops by itself about four seconds after its voice's sound
   ends, and when its send is 0): watch DSP LOAD in the SYSTEM menu. E PIANO, BELL and ORGAN cost the most of the
   voices (about as much as FM).
-* **Storage (v1.9).** Each saved slot now carries a model tag (the three-model release builds on it), and the settings record keeps a working state for each model. Presets and settings from every earlier version are read and converted automatically. A v1.0 to v1.8 preset becomes a FORMATION preset.
+* **Storage (v1.9).** Each saved slot carries a model tag, and the settings record keeps a working state for each model (see THE THREE MODELS). Presets and settings from every earlier version are read and converted automatically. A v1.0 to v1.8 preset becomes a FORMATION preset.
 * Presets and settings saved by v1.0 to v1.8 are read and converted when you recall them: the one reverb and the one delay of v1.6 and before
   become the same settings on both voices, ENV is the instrument's own and the LFOs are sines at phase 0, as they were. The first preset you save
   afterwards writes the new layout.
+
+## The three models (v1.9)
+
+Formation now has three ways to play the same two voices (A and B, crossfaded by the ALGORITHM knob) and the drums. Pick one with SELECT (one click from the performance screen: MODEL), knob 1. The sequencer keeps running when you switch, the new model starts on its bar. Each model keeps its own working state and its own presets: a saved slot remembers its model (a dot on its square in the slot screen: none FORMATION, one LANES, two DRIFT), and recalling a slot of another model takes you to that model. Sounds, effects, ENV, the drum kit, the scale, tempo and the A-B crossfade are shared pages (FX, ENV, GLO, HOME long press for DRUM) and are saved with each model.
+
+### FORMATION
+As before.
+
+### LANES: six lanes of sixteen steps
+* **Lower keys 1-16** are the steps of the lane picked: tap to turn a step on or off; **hold** a step and turn **knob 1** (its velocity) or **knob 2** (its pitch, in scale degrees above or below the root).
+* **Upper keys 1-6** pick the lane. Hold the MUTE key (the last upper key) and tap a lane to mute it.
+* **SEQ** (or HOME, or turning a knob) opens the lane pages: TIMING (LENGTH 1-16, RATE 1/4 to dotted 1/8, SHIFT, CHANCE), OUTPUT (PLAYS: MELODY, KICK, TOM, BRUSH, RIM, HAT, OPEN or MIDI only; the lane's own MIDI channel; TRANSP) and FEEL (density, swing). Lanes of different lengths run against each other.
+* **EDIT** tap makes a random lane in the way of what it plays; hold clears the lane. **ARP** starts everything again from the bar.
+* A MELODY lane plays voices A and B (and sends MIDI on its channel); a drum lane plays that drum voice and sends its General MIDI note on the lane's channel; a MIDI lane only sends.
+* DENSITY below the middle thins every lane. REC and FREEZE belong to FORMATION.
+
+### DRIFT: two generators that play live
+* **ACID** makes a line of sixteen steps (notes, rests, accents, slides) that walks the scale; **DRUMS** make kick, brush, rim, hat and open hat patterns from the chances of a style (STEADY, BROKEN, HALF, SKIP, SPARSE, BUSY), drawn again each time, with a tom fill at the end of every fourth bar. Held keys carry the acid line to their key.
+* **Upper keys 1-8**: new acid, new drums, change a few steps of the acid, change a few steps of the drums, COMMIT (writes the acid line into lane 1 and the five drums into lanes 2-6 of LANES), lock the acid, lock the drums, undo. While it plays, a change waits for the next bar (the header shows ".."). **EDIT** tap = new acid and drums, hold = AUTO ROLL (every fourth bar a few steps change). **SEL** locks or unlocks both. **ARP** starts again from the bar.
+* The dials (HOME / SEQ pages): NOTES, ACCENT, SLIDE, RANGE, PEDAL for the acid; STYLE, HITS, FILLS for the drums. They shape the next new pattern; a new STYLE makes new drums at once (next bar).

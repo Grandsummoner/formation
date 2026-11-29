@@ -1,0 +1,26 @@
+# Formation host test: the three models. SELECT once = MODEL menu, knob 1 picks the model. btn 12 PLAY, 11 SEQ, 6 EDIT, 9 SAVE. upper key 3 = bit 5 (lane 3), lower key 1 = bit 0
+3000 enc 0 1
+3100 enc 2 1
+3600 shot
+6200 btn 12
+6220 btnup 12
+7400 shot
+7900 shot
+8000 keys 0x20
+8050 keys 0
+8200 btn 11
+8220 btnup 11
+8700 shot
+12000 btn 11
+12020 btnup 11
+12200 enc 0 1
+12300 enc 2 1
+12800 shot
+15500 shot
+15600 keys 0x2
+15650 keys 0
+16500 shot
+17000 keys 0x4
+17050 keys 0
+18000 shot
+19000 end

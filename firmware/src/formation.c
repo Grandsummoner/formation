@@ -102,8 +102,8 @@ static const uint32_t DT_K[4] = {661500u, 1323000u, 1984500u, 2646000u};   /* 44
 
 static preset_t cur;                            /* the state you play */
 /* ---- the three models (v1.9). One runs at a time; each has its own state and its own presets. FORMATION's state is preset_t (above, as in v1.8); LANES and DRIFT have the same
- * sound part (core_t: the two voices, the tempo and scale, the drums) and their own data after it (a plain byte block here: the engines come with the next milestones, and
- * lay their lanes and dials over it, so that the saved layout does not change again). A saved slot is a model tag and the largest payload. */
+ * sound part (core_t: the two voices, the tempo and scale, the drums) and their own data after it. While LANES or DRIFT runs, `cur` holds its sound part (so the FX, ENV, GLO and
+ * DRUM pages work as ever) and FORMATION's own state waits in form_stash. A saved slot is a model tag and the largest payload. */
 enum { MODEL_NONE, MODEL_FORMATION, MODEL_LANES, MODEL_DRIFT };
 typedef struct { uint8_t inst, timbre, dsend, level, env[4], dtime, dfb, dtone, rsend, rsize, rtone; } voice_t;           /* 14 B: a voice's sound and its delay and reverb */
 typedef struct {
@@ -112,8 +112,20 @@ typedef struct {
     uint8_t dr_on, dr_level, dr_tone, dr_decay, dr_tune, dr_send;           /* the drum voice */
     uint8_t spare;
 } core_t;                                       /* 44 B */
-typedef struct { core_t c; uint8_t d[190]; } lanes_t;       /* 234 B */
-typedef struct { core_t c; uint8_t d[100]; } drift_t;       /* 144 B */
+/* LANES: six lanes of sixteen steps. A step is a velocity (0: no note); its pitch is a scale degree above or below the root (a nibble, -8 .. +7, stored plus 8). A lane has its
+ * own length (so lanes can run against each other), its own rate, a chance, a rotation, a transpose, its own MIDI channel, and what it plays: the melody voices (A and B,
+ * crossfaded as ever), one of the six drum voices, or only MIDI. */
+typedef struct { uint8_t st[16], pt[8], len, rate, tgt, ch, prob, rot; int8_t tr; } lane_t;      /* 31 B */
+typedef struct { core_t c; lane_t l[6]; uint8_t sel, g[3]; } lanes_t;                          /* 44 + 6 * 31 + 4 = 234 B */
+/* DRIFT: two generators that play live. ACID makes a line of sixteen steps (bits 0..3 the scale degree plus 8, bit 4 accent, bit 5 slide, bit 6 a note: clear is a rest);
+ * the DRUMS make a pattern for KICK, BRUSH, RIM, HAT and OPEN (per voice a 16-bit mask of the steps that sound, and one of the accented ones). The pattern before the last
+ * change is kept for UNDO. The dials shape the next change; COMMIT writes both into the lanes of LANES. */
+typedef struct {
+    core_t c;
+    uint8_t acid[16], dm[5][4], ua[16], um[5][4];
+    uint8_t aden, aacc, asld, arng, aped, gsty, gden, gfil, lock;               /* lock: bit 0 the acid line, bit 1 the drums */
+    uint8_t spare[19];
+} drift_t;                                                                      /* 44 + 100 = 144 B */
 #define PAY_B 234                               /* the largest payload of a saved slot */
 typedef char chk_payload[(sizeof(preset_t) <= PAY_B && sizeof(lanes_t) <= PAY_B && sizeof(drift_t) <= PAY_B) ? 1 : -1];
 typedef struct { uint8_t model; uint8_t data[PAY_B]; } pslot_t;     /* 235 B */
@@ -179,9 +191,49 @@ static void core_init(core_t *c)                 /* the sound part of LANES and 
     }
     c->bpm = p.bpm; c->div = p.div; c->swing = p.swing; c->scale = p.scale; c->root = p.root; c->oct_ = (uint8_t)p.oct; c->tr_ = (uint8_t)p.tr; c->used = p.used; c->morph_pos = p.morph_pos;
     c->dr_on = p.dr_on; c->dr_level = p.dr_level; c->dr_tone = p.dr_tone; c->dr_decay = p.dr_decay; c->dr_tune = p.dr_tune; c->dr_send = p.dr_send;
+    c->spare = p.density;                       /* (the density: how much of every lane or pattern sounds; 0 reads as the default) */
 }
-static void lanes_init(lanes_t *l) { memset(l, 0, sizeof *l); core_init(&l->c); }
-static void drift_init(drift_t *d) { memset(d, 0, sizeof *d); core_init(&d->c); }
+static preset_t form_stash;                     /* FORMATION's state while LANES or DRIFT runs */
+static void core_from_cur(core_t *c)            /* the sound part of the state that runs, into a model's record */
+{
+    uint32_t i;
+    for (i = 0; i < 2u; i++) {
+        voice_t *v = &c->v[i];
+        const scene_t *q = &cur.sc[i];
+        v->inst = q->inst; v->timbre = q->timbre; v->dsend = q->dsend; v->level = q->level;
+        memcpy(v->env, q->env, 4);
+        v->dtime = q->dtime; v->dfb = q->dfb; v->dtone = q->dtone; v->rsend = q->rsend; v->rsize = q->rsize; v->rtone = q->rtone;
+    }
+    c->bpm = cur.bpm; c->div = cur.div; c->swing = cur.swing; c->scale = cur.scale; c->root = cur.root; c->oct_ = (uint8_t)cur.oct; c->tr_ = (uint8_t)cur.tr;
+    c->used = cur.used; c->morph_pos = cur.morph_pos;
+    c->dr_on = cur.dr_on; c->dr_level = cur.dr_level; c->dr_tone = cur.dr_tone; c->dr_decay = cur.dr_decay; c->dr_tune = cur.dr_tune; c->dr_send = cur.dr_send;
+    c->spare = cur.density ? cur.density : 1u;
+}
+static void cur_from_core(const core_t *c)      /* a model's sound part becomes the state that runs (the rest of it as a new preset has it) */
+{
+    uint32_t i;
+    preset_init(&cur);
+    for (i = 0; i < 2u; i++) {
+        scene_t *q = &cur.sc[i];
+        const voice_t *v = &c->v[i];
+        q->inst = v->inst; q->timbre = v->timbre; q->dsend = v->dsend; q->level = v->level;
+        memcpy(q->env, v->env, 4);
+        q->dtime = v->dtime; q->dfb = v->dfb; q->dtone = v->dtone; q->rsend = v->rsend; q->rsize = v->rsize; q->rtone = v->rtone;
+    }
+    cur.bpm = c->bpm; cur.div = c->div; cur.swing = c->swing; cur.scale = c->scale; cur.root = c->root; cur.oct = (int8_t)c->oct_; cur.tr = (int8_t)c->tr_;
+    cur.used = c->used; cur.morph_pos = c->morph_pos;
+    cur.dr_on = c->dr_on; cur.dr_level = c->dr_level; cur.dr_tone = c->dr_tone; cur.dr_decay = c->dr_decay; cur.dr_tune = c->dr_tune; cur.dr_send = c->dr_send;
+    cur.density = c->spare ? c->spare : 128u;
+}
+static void cur_clean(void)                     /* the state that runs, kept in range (a record from outside is not trusted) */
+{
+    uint32_t i;
+    bpm_set(&cur, (int32_t)bpm_get(&cur));
+    cur.div &= 3u; cur.scale %= 10u; cur.root %= 12u; cur.oct = (int8_t)clampi(cur.oct, -3, 3);
+    cur.tr = (int8_t)clampi(cur.tr, -12, 12);
+    for (i = 0; i < 6u; i++) if (cur.lfo_rate[i] > 8u) cur.lfo_rate[i] = 0;
+    for (i = 0; i < 2u; i++) { cur.sc[i].dtime &= 3u; if (cur.sc[i].dfb > 230u) cur.sc[i].dfb = 230u; }
+}
 static void preset_from17(preset_t *d, const preset17_t *o)     /* a v1.7 preset: the same bytes, then the drums (off: it sounds as it did) */
 {
     preset_init(d);
@@ -668,6 +720,7 @@ static void app_audio(int32_t *out, uint32_t n)
 }
 /* ================================================================== 3. MIDI and notes (main loop) */
 static uint32_t slot_note[NSL], rr[2];
+static uint32_t note_vel = 127;                 /* how hard the next notes are struck (1 .. 127): the voices' level and the MIDI velocity scale with it */
 static uint32_t wa, wb;                         /* the scene weights now: 100 * cos / sin of the morph */
 
 #define CHAIN_N 8
@@ -740,7 +793,7 @@ static void voice_on(uint32_t sc, uint32_t note)
     s->inc = INC_C9[note % 12u] >> (10u - note / 12u);
     s->inst = cur.sc[sc].inst;
     slot_env(sc, s);
-    s->lvl = (8000 * (int32_t)IGAIN[cur.sc[sc].inst]) >> 8;
+    s->lvl = (((8000 * (int32_t)IGAIN[cur.sc[sc].inst]) >> 8) * (int32_t)note_vel) / 127;
     slot_note[idx] = note;
     s->gate = 1;
     s->serial++;
@@ -758,26 +811,28 @@ static void voices_off(void)
     for (i = 0; i < NSL; i++) sl[i].gate = 0;
 }
 
-typedef struct { uint32_t due; uint8_t note, sc, on; } poff_t;
+typedef struct { uint32_t due; uint8_t note, sc, on, ch; } poff_t;      /* sc: 0 A, 1 B, 2 a drum, 3 a lane's melody note (both voices), 4 a lane's MIDI-only note */
 static poff_t poff[32];
 
-static void send_off(uint32_t sc, uint32_t note)
+static void send_off_ch(uint32_t sc, uint32_t note, uint32_t ch)
 {
-    midi_send(0x80u | glob.ch[sc], note, 0);
+    midi_send(0x80u | (ch & 15u), note, 0);
     if (sc < 2u) voice_off(sc, note);                                           /* (2 is the drums: nothing sounds on after the note) */
+    else if (sc == 3u) { voice_off(0, note); voice_off(1, note); }
 }
+static void send_off(uint32_t sc, uint32_t note) { send_off_ch(sc, note, glob.ch[sc]); }
 static void note_on(uint32_t sc, uint32_t note, uint32_t gate_ticks)
 {
     uint32_t w = sc ? wb : wa, i;
     if (!w) return;
     for (i = 0; i < 32u; i++)                   /* the same note still sounding: stop it first */
         if (poff[i].on && poff[i].note == note && poff[i].sc == sc) { send_off(sc, note); poff[i].on = 0; }
-    midi_send(0x90u | glob.ch[sc], note, w);
+    midi_send(0x90u | glob.ch[sc], note, (w * note_vel / 127u) ? (w * note_vel / 127u) : 1u);
     voice_on(sc, note);
     if (gate_ticks)
         for (i = 0; i < 32u; i++)
             if (!poff[i].on) {
-                poff[i].on = 1; poff[i].note = (uint8_t)note; poff[i].sc = (uint8_t)sc;
+                poff[i].on = 1; poff[i].note = (uint8_t)note; poff[i].sc = (uint8_t)sc; poff[i].ch = glob.ch[sc];
                 poff[i].due = fm1_ticks() + gate_ticks;
                 break;
             }
@@ -788,10 +843,11 @@ static void offs_run(uint32_t now, int force)
     for (i = 0; i < 32u; i++)
         if (poff[i].on && (force || (int32_t)(now - poff[i].due) >= 0)) {
             poff[i].on = 0;
-            send_off(poff[i].sc, poff[i].note);
+            send_off_ch(poff[i].sc, poff[i].note, poff[i].ch);
         }
 }
 
+static int32_t drum_ch = -1;                    /* a lane that plays a drum sends it on its own channel (-1: the drums' channel) */
 static uint32_t dr_hits[NDR], dr_last[NDR], dr_vmax;     /* (how many, the last pitch and the loudest hit: the tests look at them) */
 static uint32_t step_ticks(void);
 static void drum_hit(uint32_t lane, uint32_t vel, uint32_t note)   /* vel 1..127; note: the pitch of a KICK or TOM (MIDI), the others ignore it */
@@ -829,10 +885,10 @@ static void drum_hit(uint32_t lane, uint32_t vel, uint32_t note)   /* vel 1..127
     d->serial++;
     dr_hits[lane % NDR]++; dr_last[lane % NDR] = note;
     if (vel > dr_vmax) dr_vmax = vel;
-    midi_send(0x90u | glob.ch[2], DR_GM[lane % NDR], vel);
+    midi_send(0x90u | (drum_ch >= 0 ? (uint32_t)drum_ch : glob.ch[2]), DR_GM[lane % NDR], vel);
     for (i = 0; i < 32u; i++)
         if (!poff[i].on) {
-            poff[i].on = 1; poff[i].note = DR_GM[lane % NDR]; poff[i].sc = 2;
+            poff[i].on = 1; poff[i].note = DR_GM[lane % NDR]; poff[i].sc = 2; poff[i].ch = (uint8_t)(drum_ch >= 0 ? (uint32_t)drum_ch : glob.ch[2]);
             poff[i].due = fm1_ticks() + step_ticks() / 4u;
             break;
         }
@@ -843,6 +899,7 @@ static void recall_apply(int32_t slot);
 static void roll(void);
 static uint8_t auto_roll;
 static uint8_t running, frozen, latch, first_of_chord = 1, fwd = 1, cstep = 7;
+static uint32_t mstep = 0xFFFFFFFFu;                 /* LANES and DRIFT: the steps counted from the start (the first is 0) */
 static uint8_t held[12], held_n, latchn[12], latch_len, frz_pool[12], frz_n;
 static uint8_t frz_p[8], frz_e[6];              /* what Freeze locks: the step levels and the six parameters */
 static uint8_t mute_mask;
@@ -1025,6 +1082,7 @@ static void do_step_inner(void)
         recall_apply(pend_slot);
         pend_slot = -1;
     }
+    if (glob.model != MODEL_FORMATION) return;                                      /* (the chain or a recall took us to another model) */
     /* the step's probability: the scenes' faders, the Morph smear, then the density */
     if (frozen) p = frz_p[ls];
     else {
@@ -1109,10 +1167,314 @@ static void drum_step(void)
     if ((!ds_sounded && ls == 7u && rnd8() < 110u * room / 255u) || (ds_sounded && interval >= 12u && rnd8() < shadow / 2u)) drum_hit(DR_OPEN, dvel(32, 0), 0);
     if (ds_sounded) { dm_prev = ds_raw; dm_have = 1; }
 }
+/* ================================================================== 4b. the three models: LANES and DRIFT
+ * FORMATION is the engine above. LANES and DRIFT play the same two voices and the same drum voices in two other ways. Both run on the step clock and count the steps in
+ * mstep (a bar is sixteen of them), so every position comes from it, and a switch of model, or a restart, begins again on the bar. */
+static const uint8_t LANE_DIV[4] = {4, 2, 1, 3};            /* the steps a lane step lasts: 1/4, 1/8, 1/16, dotted 1/8 at STEP 1/16 */
+static const uint8_t DRV[5] = {DR_KICK, DR_BRUSH, DR_RIM, DR_HAT, DR_OPEN};          /* DRIFT's drum voices */
+static uint8_t lane_pos[6];                     /* where each lane is (for the screen) */
+static uint16_t lane_hold, lane_tch;            /* the step keys held, and those whose knobs were turned meanwhile (a tap toggles the step; a hold edits it) */
+static uint8_t gen_pend;                        /* DRIFT: what waits for the next bar: 1 new acid, 2 new drums, 4 change a little of the acid, 8 of the drums, 32 undo */
+static uint32_t bar_n;
+
+static void lanes_reset(void) { uint32_t i; for (i = 0; i < 6u; i++) lane_pos[i] = 0; bar_n = 0; }
+static uint32_t lane_len(uint32_t li) { uint32_t n = lanes_cur.l[li % 6u].len; return n < 1u ? 1u : n > 16u ? 16u : n; }
+static int32_t lane_off(const lane_t *L, uint32_t pos) { return (int32_t)((L->pt[(pos >> 1) & 7u] >> ((pos & 1u) * 4u)) & 15u) - 8; }
+static void lane_set_off(lane_t *L, uint32_t pos, int32_t off)
+{
+    uint32_t sh = (pos & 1u) * 4u, i = (pos >> 1) & 7u, v = (uint32_t)(clampi(off, -8, 7) + 8);
+    L->pt[i] = (uint8_t)((L->pt[i] & ~(15u << sh)) | (v << sh));
+}
+
+static void lanes_init(lanes_t *l)
+{
+    static const uint8_t TG[6] = {0, 0, 1, 3, 5, 6};                    /* lead, bass, kick, brush, hat, open */
+    static const uint8_t LEAD[16] = {90, 0, 0, 70, 0, 0, 80, 0, 90, 0, 0, 70, 0, 0, 80, 0};
+    static const int8_t LOFF[16] = {0, 0, 0, 2, 0, 0, 4, 0, 2, 0, 0, 5, 0, 0, 3, 0};
+    uint32_t i;
+    memset(l, 0, sizeof *l);
+    core_init(&l->c);
+    for (i = 0; i < 6u; i++) {
+        lane_t *L = &l->l[i];
+        memset(L->pt, 0x88, sizeof L->pt);                              /* (every step on the root) */
+        L->len = 16; L->rate = 2; L->tgt = TG[i]; L->ch = (uint8_t)i; L->prob = 255;
+    }
+    for (i = 0; i < 16u; i++) {
+        l->l[0].st[i] = LEAD[i];
+        l->l[0].pt[i >> 1] = (uint8_t)((l->l[0].pt[i >> 1] & ~(15u << ((i & 1u) * 4u))) | ((uint32_t)(LOFF[i] + 8) << ((i & 1u) * 4u)));
+    }
+    for (i = 0; i < 16u; i += 4u) l->l[2].st[i] = 90;                   /* kick: the beats */
+    l->l[1].st[0] = 100; l->l[1].st[8] = 84; l->l[1].tr = -12;         /* bass: the first and the middle of the bar, an octave down */
+    l->l[3].st[4] = 64; l->l[3].st[12] = 64;                            /* brush: the backbeat */
+    for (i = 2; i < 16u; i += 4u) l->l[4].st[i] = 46;                   /* hat: between the beats */
+    l->l[5].st[14] = 48;
+}
+#define AC(on, deg, acc, sld) ((uint8_t)(((on) ? 0x40 : 0) | ((deg) + 8) | ((acc) ? 0x10 : 0) | ((sld) ? 0x20 : 0)))
+static void drift_init(drift_t *d)
+{
+    static const uint8_t ACID[16] = {AC(1, 0, 1, 0), 0, AC(1, 0, 0, 0), AC(1, 3, 0, 1), AC(1, 2, 0, 0), 0, AC(1, 0, 1, 0), AC(1, -2, 0, 0),
+                                     AC(1, 0, 0, 0), 0, AC(1, 4, 1, 1), AC(1, 3, 0, 0), 0, AC(1, 0, 0, 0), AC(1, 5, 1, 0), AC(1, 2, 0, 0)};
+    memset(d, 0, sizeof *d);
+    core_init(&d->c);
+    memcpy(d->acid, ACID, 16);
+    d->dm[0][0] = d->dm[0][1] = 0x11; d->dm[0][2] = d->dm[0][3] = 0x01;        /* kick: the beats, the first and the middle of the bar accented */
+    d->dm[1][0] = d->dm[1][1] = 0x10;                                           /* brush: the backbeat */
+    d->dm[3][0] = d->dm[3][1] = 0x44;                                           /* hat: between the beats */
+    d->dm[4][1] = 0x40;                                                         /* open hat: the last off-beat */
+    d->aden = 170; d->aacc = 90; d->asld = 60; d->arng = 128; d->aped = 90; d->gsty = 0; d->gden = 96; d->gfil = 70;
+    memcpy(d->ua, d->acid, 16); memcpy(d->um, d->dm, 20);
+}
+
+static void lane_note(uint32_t ch, uint32_t note, uint32_t vel, uint32_t gate_ticks, uint32_t internal)     /* a lane's pitched note: its own MIDI channel, and (internal) the voices */
+{
+    uint32_t i, s, sc = internal ? 3u : 4u;
+    for (i = 0; i < 32u; i++)                   /* the same note still sounding on that channel: stop it first */
+        if (poff[i].on && poff[i].sc >= 3u && poff[i].note == note && poff[i].ch == ch) { send_off_ch(poff[i].sc, note, ch); poff[i].on = 0; }
+    midi_send(0x90u | (ch & 15u), note, vel);
+    if (internal) {
+        note_vel = vel;
+        for (s = 0; s < 2u; s++) if (s ? wb : wa) voice_on(s, note);
+        note_vel = 127;
+    }
+    for (i = 0; i < 32u; i++)
+        if (!poff[i].on) {
+            poff[i].on = 1; poff[i].note = (uint8_t)note; poff[i].sc = (uint8_t)sc; poff[i].ch = (uint8_t)(ch & 15u);
+            poff[i].due = fm1_ticks() + gate_ticks;
+            break;
+        }
+}
+static void lane_play(uint32_t li, uint32_t pos, uint32_t vel)
+{
+    const lane_t *L = &lanes_cur.l[li % 6u];
+    uint32_t tgt = L->tgt % 8u, ch = L->ch & 15u, dv = LANE_DIV[L->rate & 3u];
+    int32_t semi = deg_semi(cur.scale, lane_off(L, pos));
+    if (vel > 127u) vel = 127u;
+    if (tgt >= 1u && tgt <= 6u) {               /* a drum voice: the pitch of a kick or a tom follows the key and the step's degree */
+        uint32_t d = tgt - 1u;
+        drum_ch = (int32_t)ch;
+        drum_hit(d, vel, (uint32_t)clampi((d == DR_KICK ? 36 : 48) + (int32_t)cur.root + semi + L->tr, 24, 84));
+        drum_ch = -1;
+    } else {
+        int32_t p = clampi(48 + (int32_t)cur.root + semi + L->tr + (int32_t)cur.oct * 12 + cur.tr, 0, 127);
+        lane_note(ch, (uint32_t)p, vel, (step_ticks() / 100u) * (dv * 55u), tgt == 0u);
+    }
+    hit_ticks = fm1_ticks();
+    hit_n++;
+}
+static void lanes_step(void)
+{
+    uint32_t li;
+    mstep++;
+    ds_sounded = 0;
+    for (li = 0; li < 6u; li++) {
+        const lane_t *L = &lanes_cur.l[li];
+        uint32_t dv = LANE_DIV[L->rate & 3u], len = lane_len(li), pos, vel;
+        if (mstep % dv) continue;
+        pos = (mstep / dv + (uint32_t)(L->rot & 15u)) % len;
+        lane_pos[li] = (uint8_t)pos;
+        if ((mute_mask >> li) & 1u) continue;
+        vel = L->st[pos] & 127u;
+        if (!vel) continue;
+        if (L->prob != 255u && rnd8() >= L->prob) continue;                    /* the lane's chance */
+        if (cur.density < 128u && (rnd8() >> 1) >= cur.density) continue;      /* DENSITY below the middle thins every lane */
+        lane_play(li, pos, vel);
+    }
+}
+static void lane_roll(uint32_t li)              /* a new random lane, in the way of what it plays */
+{
+    lane_t *L = &lanes_cur.l[li % 6u];
+    uint32_t i, t = L->tgt % 8u;
+    int32_t deg = 0;
+    for (i = 0; i < 16u; i++) {
+        uint32_t w;
+        if (t == 0u || t == 7u) w = 90u;
+        else if (t == 1u) w = (i & 3u) ? 20u : 190u;
+        else if (t == 3u) w = (i & 7u) == 4u ? 200u : 22u;
+        else if (t == 5u) w = (i & 1u) ? 40u : 150u;
+        else if (t == 6u) w = (i & 7u) == 6u ? 80u : 14u;
+        else w = t == 4u ? 30u : 26u;
+        L->st[i] = rnd8() < w ? (uint8_t)(56u + rnd8() % 60u) : 0u;
+        if (t == 0u || t == 7u || t == 1u || t == 2u) {
+            uint32_t r = rnd8();
+            deg += r < 70u ? 0 : r < 130u ? 1 : r < 190u ? -1 : r < 225u ? 2 : -2;
+            deg = clampi(deg, -4, 6);
+            lane_set_off(L, i, deg);
+        } else lane_set_off(L, i, 0);
+    }
+}
+static void lane_clear(uint32_t li) { lane_t *L = &lanes_cur.l[li % 6u]; memset(L->st, 0, sizeof L->st); memset(L->pt, 0x88, sizeof L->pt); }
+
+/* ---- DRIFT's generators. ACID walks the scale: it comes back to the root now and then (PEDAL), jumps an octave rarely, rests (NOTES), accents (ACCENT) and slides into the
+ * next note (SLIDE); RANGE is how far from the root it goes. The DRUMS draw each hit from a table of chances for each style (not a fixed pattern, and not a regular spacing of
+ * hits: the same style gives a new pattern each time), HITS scales the chances. '.' is never, 1 .. f is rare .. nearly always. */
+static const char DSTY[6][5][17] = {
+    {"f..1d...f..2d..1", "....e..2....e..3", "..1...21..1...21", ".5a..5a..5a..5a.", ".......2......a."},         /* STEADY */
+    {"e..8..4...c..5..", "....e..3....e.4a", "..5...3...5...3.", "8.5.8.5.8.5.8.a5", "......2......3.."},         /* BROKEN */
+    {"f.....3...6..2..", "........e.....3.", "..3...2.....3...", "a.4.a.4.a.4.a.5.", "..........4....5"},         /* HALF */
+    {"d..4..d..4..c..3", "..3.....e..3..a.", ".4..2..4..2..4..", "5.8.5.8.5.8.5.8.", ".....3.....4...a"},         /* SKIP */
+    {"d.......6.....2.", "........a.......", "....2.....3.....", "4...3...4...3..5", "..............3."},         /* SPARSE */
+    {"f..4..8..6..a..4", "..3.e.3.4.3.e.3a", "3.5.3.5.3.5.3.5.", "8a98a98a98a98a9a", "..4....5...4...6"},         /* BUSY */
+};
+static const char *const DSTY_NAME[6] = {"STEADY", "BROKEN", "HALF", "SKIP", "SPARSE", "BUSY"};
+static uint32_t dsty_w(uint32_t sty, uint32_t v, uint32_t i)       /* the chance (0 .. 255) of voice v at step i in a style */
+{
+    char c = DSTY[sty % 6u][v % 5u][i & 15u];
+    return c == '.' ? 0u : (uint32_t)(c >= 'a' ? c - 'a' + 10 : c - '0') * 17u;
+}
+static void drift_snapshot(void) { memcpy(drift_cur.ua, drift_cur.acid, 16); memcpy(drift_cur.um, drift_cur.dm, 20); }
+static void acid_gen(void)
+{
+    drift_t *d = &drift_cur;
+    uint32_t i, pon = 90u + (uint32_t)d->aden * 160u / 255u;            /* the chance a step has a note: about a third to nearly all */
+    int32_t deg = 0, rng = 3 + (int32_t)d->arng * 5 / 255, lo = rng > 8 ? -8 : -rng, hi = rng > 7 ? 7 : rng;
+    for (i = 0; i < 16u; i++) {
+        uint8_t a = 0;
+        if (i == 0u || rnd8() < pon) {
+            if (rnd8() < d->aped) deg = 0;
+            else {
+                uint32_t r = rnd8();
+                deg += r < 50u ? 0 : r < 110u ? 1 : r < 170u ? -1 : r < 205u ? 2 : r < 235u ? -2 : r < 245u ? 3 : (r & 1u) ? 7 : -7;
+                deg = clampi(deg, lo, hi);
+            }
+            a = (uint8_t)(0x40u | (uint32_t)(deg + 8));
+            if (rnd8() < d->aacc) a |= 0x10u;
+            if (rnd8() < d->asld) a |= 0x20u;
+        }
+        d->acid[i] = a;
+    }
+}
+static void acid_mutate(void)                   /* a few steps change: a rest becomes a note or the other way, a note moves a degree or two, an accent flips */
+{
+    drift_t *d = &drift_cur;
+    uint32_t n = 2u + rnd8() % 3u, k, tries;
+    uint8_t before[16];
+    memcpy(before, d->acid, 16);
+    for (tries = 0; tries < 6u; tries++) {                      /* (until something has changed: a rest turned to a rest is no change) */
+    for (k = 0; k < n; k++) {
+        uint32_t i = rnd8() & 15u, r = rnd8();
+        uint8_t a = d->acid[i];
+        if (r < 80u) {
+            if (a & 0x40u) a = 0; else a = (uint8_t)(0x40u | (uint32_t)(clampi((int32_t)(rnd8() % 7u) - 2, -8, 7) + 8));
+        } else if (r < 190u) {
+            if (a & 0x40u) a = (uint8_t)((a & ~15u) | (uint32_t)(clampi((int32_t)(a & 15u) - 8 + ((rnd8() & 1u) ? 1 : -1) * (int32_t)(1u + (rnd8() & 1u)), -8, 7) + 8));
+        } else if (a & 0x40u) a ^= (uint8_t)((r & 1u) ? 0x10u : 0x20u);
+        d->acid[i] = a;
+    }
+    if (memcmp(before, d->acid, 16) != 0) break;
+    }
+}
+static void drums_gen(void)
+{
+    drift_t *d = &drift_cur;
+    uint32_t v, i, sty = d->gsty % 6u, f = (uint32_t)d->gden + 32u;      /* HITS: from a quarter of the chances to more than double */
+    for (v = 0; v < 5u; v++) {
+        uint32_t m = 0, a = 0;
+        for (i = 0; i < 16u; i++) {
+            uint32_t w = dsty_w(sty, v, i), w2 = w * f / 128u;
+            if (w2 > 255u) w2 = 255u;
+            if (w2 && (w2 == 255u || rnd8() < w2)) {
+                m |= 1u << i;
+                if (rnd8() < (w >= 200u ? 150u : 28u)) a |= 1u << i;
+            }
+        }
+        d->dm[v][0] = (uint8_t)m; d->dm[v][1] = (uint8_t)(m >> 8); d->dm[v][2] = (uint8_t)a; d->dm[v][3] = (uint8_t)(a >> 8);
+    }
+}
+static void drums_mutate(void)                  /* a few cells are drawn again from the style */
+{
+    drift_t *d = &drift_cur;
+    uint32_t n = 3u + rnd8() % 4u, k;
+    for (k = 0; k < n; k++) {
+        uint32_t v = rnd8() % 5u, i = rnd8() & 15u, w = dsty_w(d->gsty, v, i) * ((uint32_t)d->gden + 32u) / 128u, on = rnd8() < (w > 255u ? 255u : w + 14u);
+        uint32_t b = i >> 3, bit = 1u << (i & 7u);
+        if (on) d->dm[v][b] |= (uint8_t)bit; else d->dm[v][b] &= (uint8_t)~bit;
+        d->dm[v][2u + b] &= (uint8_t)~bit;
+    }
+}
+static void drift_apply(uint32_t f)             /* the changes that were asked for, except what is locked */
+{
+    drift_t *d = &drift_cur;
+    if (f & 32u) {                              /* UNDO: the pattern before the last change comes back, and the one now becomes the one to go back to */
+        uint8_t t[20];
+        memcpy(t, d->acid, 16); memcpy(d->acid, d->ua, 16); memcpy(d->ua, t, 16);
+        memcpy(t, d->dm, 20); memcpy(d->dm, d->um, 20); memcpy(d->um, t, 20);
+        return;
+    }
+    if (f & 15u) drift_snapshot();
+    if (!(d->lock & 1u)) { if (f & 1u) acid_gen(); else if (f & 4u) acid_mutate(); }
+    if (!(d->lock & 2u)) { if (f & 2u) drums_gen(); else if (f & 8u) drums_mutate(); }
+}
+static void drift_commit(void)                  /* both generators' patterns into the lanes of LANES: the acid line in lane 1, the drums in lanes 2 .. 6 */
+{
+    drift_t *d = &drift_cur;
+    uint32_t i, v;
+    lane_t *L = &lanes_cur.l[0];
+    memset(L->st, 0, sizeof L->st); memset(L->pt, 0x88, sizeof L->pt);
+    for (i = 0; i < 16u; i++) {
+        uint32_t a = d->acid[i];
+        if (a & 0x40u) { L->st[i] = (a & 0x10u) ? 118u : 84u; lane_set_off(L, i, (int32_t)(a & 15u) - 8); }
+    }
+    L->len = 16; L->rate = 2; L->tgt = 0; L->prob = 255; L->rot = 0; L->tr = 0;
+    for (v = 0; v < 5u; v++) {
+        lane_t *M = &lanes_cur.l[1u + v];
+        memset(M->st, 0, sizeof M->st); memset(M->pt, 0x88, sizeof M->pt);
+        for (i = 0; i < 16u; i++)
+            if ((d->dm[v][i >> 3] >> (i & 7u)) & 1u) M->st[i] = (d->dm[v][2u + (i >> 3)] >> (i & 7u)) & 1u ? 92u : 66u;
+        M->len = 16; M->rate = 2; M->tgt = (uint8_t)(DRV[v] + 1u); M->prob = 255; M->rot = 0; M->tr = 0;
+    }
+}
+static void gen_request(uint32_t f)             /* at the next bar while it plays; at once when it stands still */
+{
+    if (running) gen_pend |= (uint8_t)f; else drift_apply(f);
+}
+static void drift_bar(void)
+{
+    bar_n++;
+    if (gen_pend) { uint32_t f = gen_pend; gen_pend = 0; drift_apply(f); }
+    else if (auto_roll && (bar_n & 3u) == 0u) drift_apply(12u);          /* AUTO ROLL: every fourth bar a few steps change */
+}
+static void drift_step(void)
+{
+    drift_t *d = &drift_cur;
+    uint32_t s, v, a;
+    mstep++;
+    s = mstep & 15u;
+    if (s == 0u) drift_bar();
+    ds_sounded = 0;
+    a = d->acid[s];
+    if ((a & 0x40u) && !(mute_mask & 1u)) {     /* the acid line: held keys carry it to their key */
+        int32_t base = held_n ? (int32_t)held[0] : 48 + (int32_t)cur.root + (int32_t)cur.oct * 12 + cur.tr;
+        int32_t pitch = clampi(base + deg_semi(cur.scale, (int32_t)(a & 15u) - 8), 0, 127);
+        uint32_t i, gate = (step_ticks() / 100u) * (((a & 0x20u) && (d->acid[(s + 1u) & 15u] & 0x40u)) ? 125u : 50u);
+        note_vel = (a & 0x10u) ? 120u : 84u;
+        for (i = 0; i < 2u; i++) note_on(i, (uint32_t)pitch, gate);
+        note_vel = 127;
+        hit_ticks = fm1_ticks();
+        hit_n++;
+    }
+    for (v = 0; v < 5u; v++) {                  /* the drum pattern */
+        uint32_t on = ((uint32_t)d->dm[v][s >> 3] >> (s & 7u)) & 1u, ac = ((uint32_t)d->dm[v][2u + (s >> 3)] >> (s & 7u)) & 1u, vel;
+        if (!on || ((mute_mask >> (v + 1u)) & 1u)) continue;
+        vel = (v == 0u ? (ac ? 92u : 72u) : v == 1u ? (ac ? 72u : 50u) : v == 2u ? (ac ? 58u : 40u) : v == 3u ? (ac ? 48u : 32u) : (ac ? 52u : 38u)) + (rnd8() & 7u);
+        drum_hit(DRV[v], vel, (v == 0u ? 36u : 48u) + cur.root);
+    }
+    if ((bar_n & 3u) == 3u && s >= 12u && d->gfil && rnd8() < d->gfil) {    /* a fill at the end of every fourth bar: toms falling down the scale, a brush roll at the very end */
+        if (s == 15u) drum_hit(DR_BRUSH, 56u + (rnd8() & 7u), 0);
+        else drum_hit(DR_TOM, 52u + (rnd8() & 7u), (uint32_t)clampi(48 + (int32_t)cur.root + deg_semi(cur.scale, 4 - ((int32_t)s - 12) * 2), 36, 72));
+    }
+}
+
+static void bar_events(void)                    /* a new bar of LANES or DRIFT: the chain counts it, a recall that waited goes now */
+{
+    if (chain_on) chain_measure();
+    if (pend_slot >= 0) { int32_t ps = pend_slot; pend_slot = -1; recall_apply(ps); }
+}
 static void do_step(void)
 {
-    do_step_inner();
-    drum_step();
+    if (glob.model != MODEL_FORMATION && ((mstep + 1u) & 15u) == 0u) bar_events();
+    if (glob.model == MODEL_LANES) lanes_step();
+    else if (glob.model == MODEL_DRIFT) drift_step();
+    else { do_step_inner(); if (glob.model == MODEL_FORMATION) drum_step(); }
     if (rec_state == 2u && rec_cnt >= 8u) rec_finish();                              /* eight steps are in */
 }
 
@@ -1185,6 +1547,7 @@ static void transport(int on)
     if (on && !running) {
         running = 1;
         cstep = 7; fwd = 1;
+        if (!xc_cont) { mstep = 0xFFFFFFFFu; lanes_reset(); }
         next_t = fm1_ticks();
         last_t = next_t;
         clk_next = next_t;
@@ -1234,7 +1597,7 @@ static void ext_poll(uint32_t now)                      /* the main loop: the cl
             xc_seen = 1; xc_last = t;
             if (c == 1u) {
                 if (!running) transport(1);
-                cstep = 7; fwd = 1; xc_n = 0; xc_stepno = 0; xc_pend = 0; xc_run = 1; xc_wn = 0; auto_arm();
+                cstep = 7; fwd = 1; mstep = 0xFFFFFFFFu; lanes_reset(); xc_n = 0; xc_stepno = 0; xc_pend = 0; xc_run = 1; xc_wn = 0; auto_arm();
             } else if (c == 2u) {
                 if (!running) { uint8_t cs = cstep, fw = fwd; xc_cont = 1; transport(1); xc_cont = 0; cstep = cs; fwd = fw; }
                 xc_run = 1;
@@ -1392,10 +1755,55 @@ static void led(uint32_t id, int on)            /* fm1_led_key, unless that LED 
     fm1_led_key(id, on);
 }
 
-static void recall_apply(int32_t slot)          /* the engine calls it at the end of a measure */
+static const char *const MODEL_NAME[4] = {"", "FORMATION", "LANES", "DRIFT"};
+static void model_sync_out(void)                /* the sound part of the state that runs goes into its model's record (LANES and DRIFT keep it there; FORMATION is cur itself) */
 {
-    if (slot < 0 || slot > 15 || bank.s[slot].model != MODEL_FORMATION) return;               /* (a slot of another model: that model recalls it) */
-    memcpy(&cur, bank.s[slot].data, sizeof cur);
+    if (glob.model == MODEL_LANES) core_from_cur(&lanes_cur.c);
+    else if (glob.model == MODEL_DRIFT) core_from_cur(&drift_cur.c);
+}
+static void model_switch(uint32_t m)            /* the sequencer goes on running; the notes that sound are let go, and the new model begins on its bar */
+{
+    if (m < MODEL_FORMATION || m > MODEL_DRIFT || m == glob.model) return;
+    model_sync_out();
+    if (glob.model == MODEL_FORMATION) form_stash = cur;
+    offs_run(0, 1);
+    voices_off();
+    frozen = 0; rec_state = 0; mot_on = 0; mute_mask = 0; gen_pend = 0; lane_hold = lane_tch = 0;
+    glob.model = (uint8_t)m;
+    if (m == MODEL_FORMATION) cur = form_stash;
+    else { cur_from_core(m == MODEL_LANES ? &lanes_cur.c : &drift_cur.c); cur_clean(); }
+    mstep = 0xFFFFFFFFu;
+    lanes_reset();
+    weights();
+}
+static void model_init(void)                    /* INIT ALL: the model that runs, as new */
+{
+    if (glob.model == MODEL_LANES) { lanes_init(&lanes_cur); cur_from_core(&lanes_cur.c); }
+    else if (glob.model == MODEL_DRIFT) { drift_init(&drift_cur); cur_from_core(&drift_cur.c); }
+    else preset_init(&cur);
+    mstep = 0xFFFFFFFFu; lanes_reset();
+}
+static void lanes_clean(void)                   /* a record from outside, kept in range */
+{
+    uint32_t i;
+    for (i = 0; i < 6u; i++) {
+        lane_t *L = &lanes_cur.l[i];
+        if (L->len < 1u || L->len > 16u) L->len = 16;
+        L->rate &= 3u; L->tgt %= 8u; L->ch &= 15u; L->rot &= 15u; L->tr = (int8_t)clampi(L->tr, -24, 24);
+    }
+    lanes_cur.sel %= 6u;
+    drift_cur.gsty %= 6u; drift_cur.lock &= 3u;
+}
+static void recall_apply(int32_t slot)          /* the engine calls it at the end of a measure; a slot of another model takes us to that model */
+{
+    uint32_t m;
+    if (slot < 0 || slot > 15) return;
+    m = bank.s[slot].model;
+    if (m < MODEL_FORMATION || m > MODEL_DRIFT) return;
+    if (m != glob.model) model_switch(m);
+    if (m == MODEL_FORMATION) memcpy(&cur, bank.s[slot].data, sizeof cur);
+    else if (m == MODEL_LANES) { memcpy(&lanes_cur, bank.s[slot].data, sizeof lanes_cur); lanes_clean(); cur_from_core(&lanes_cur.c); cur_clean(); }
+    else { memcpy(&drift_cur, bank.s[slot].data, sizeof drift_cur); lanes_clean(); cur_from_core(&drift_cur.c); cur_clean(); }
     glob.slot = (uint8_t)slot;
     mot_on = 0;                                 /* (a capture's motion belongs to the pattern it came with) */
     flash(KEY_LED(WHITE_KEY[slot]), 2);
@@ -1416,14 +1824,14 @@ static void chain_measure(void)                 /* a new measure while the chain
     chain_left = (uint8_t)(1u << (code > 4u ? 4u : code));
     slot = chain[n] & 15u;
     bank_open();
-    if (bank.s[slot].model == MODEL_FORMATION) { pend_slot = -1; recall_apply((int32_t)slot); }
+    if (bank.s[slot].model != MODEL_NONE) { pend_slot = -1; recall_apply((int32_t)slot); }
     hud_num("CHAIN SLOT", (int32_t)slot + 1, 0);
 }
 
 /* ================================================================== 6. the screen */
 /* a theme: the ramp of the chrome (dark to bright), the two scenes' colours, a colour for each group of pages (HOME, FX,
  * LFO, GLO), and the towers (low to high). The first three keep their places in the saved settings. */
-enum { G_HOME, G_FX, G_LFO, G_GLO, G_ENV, G_DRUM };                  /* the groups of pages: each has a colour in the theme */
+enum { G_HOME, G_FX, G_LFO, G_GLO, G_ENV, G_DRUM, G_LANE, G_GEN };                  /* the groups of pages: each has a colour in the theme */
 #define NTHEME 6u
 typedef struct { const char *name; uint16_t c[5]; uint16_t a, b, g[4], t0, t1; } theme_t;
 static const theme_t THEME[NTHEME] = {
@@ -1451,7 +1859,7 @@ static uint16_t col_a, col_b, col_mix;          /* RICH and WILD: each scene's c
 static uint8_t col_key[4] = {255, 255, 255, 255};
 #define C_A (fxs.cmode == 0u ? pal[3] : col_a)
 #define C_B (fxs.cmode == 0u ? pal[4] : col_b)
-#define GCOL0(grp) (TH.g[(grp) == G_ENV ? G_FX : (grp) == G_DRUM ? G_LFO : (grp) & 3u])
+#define GCOL0(grp) (TH.g[(grp) >= G_LANE ? G_HOME : (grp) == G_ENV ? G_FX : (grp) == G_DRUM ? G_LFO : (grp) & 3u])
 #define GCOL(grp) (fxs.cmode == 0u ? pal[3] : mixc(GCOL0(grp), col_mix, 70))        /* a group's colour, a little towards the morph's */
 
 static uint16_t vivid(uint16_t c)               /* brighter and more saturated */
@@ -1737,6 +2145,25 @@ static void draw_towers(void)
 static void draw_head(void)
 {
     char s[40], *p = s;
+    if (glob.model != MODEL_FORMATION) {
+        if (glob.model == MODEL_LANES) { p = p_str(p, "LANES L"); p = p_num(p, (uint32_t)lanes_cur.sel % 6u + 1u); }
+        else p = p_str(p, "DRIFT");
+        *p++ = ' ';
+        p = p_num(p, bpm_get(&cur));
+        p = p_str(p, " BPM");
+        if (glob.model == MODEL_LANES && (mute_mask & 63u)) p = p_str(p, " MUTE");
+        if (glob.model == MODEL_DRIFT) {
+            if (drift_cur.lock & 1u) p = p_str(p, " LA");
+            if (drift_cur.lock & 2u) p = p_str(p, " LD");
+            if (held_n) p = p_str(p, " KEY");
+            if (gen_pend) p = p_str(p, " ..");
+            if (auto_roll) p = p_str(p, " RND");
+        }
+        if (chain_on) p = p_str(p, " CHN");
+        *p = 0;
+        draw_text_box(8, 2, 224, &FONT_S, s, C_A, 0);
+        return;
+    }
     p = p_str(p, edit_sc ? "B " : "A ");
     p = p_str(p, cur.mode == MODE_ARP ? "ARP " : "SEQ ");
     p = p_num(p, bpm_get(&cur));
@@ -1750,6 +2177,64 @@ static void draw_head(void)
     if (auto_roll) p = p_str(p, " RND");
     *p = 0;
     draw_text_box(8, 2, 224, &FONT_S, s, frozen ? pal[4] : edit_sc ? C_B : C_A, 0);
+}
+
+static void draw_lanes(uint32_t part)           /* LANES: three lanes of sixteen steps, the lane picked marked at the left, the steps' brightness their velocity, a bar under the step each lane is on */
+{
+    uint32_t r, i;
+    cv_begin(240, 64, C_BLACK);
+    for (r = 0; r < 3u; r++) {
+        uint32_t li = part * 3u + r, len = lane_len(li), pos = lane_pos[li], muted = (mute_mask >> li) & 1u, sel = li == (uint32_t)(lanes_cur.sel % 6u);
+        const lane_t *L = &lanes_cur.l[li];
+        int32_t y = (int32_t)r * 21;
+        uint32_t tg = L->tgt & 7u;
+        uint16_t col = tg == 0u ? C_A : tg == 7u ? C_B : GCOL(G_LFO);
+        char t[2] = {(char)('1' + li), 0};
+        if (muted) col = pal[1];
+        cv_rect(0, y, 12, 18, sel ? pal[4] : dimc(col, 80));
+        cv_text(3, y + 3, &FONT_S, t, sel ? C_BLACK : col);
+        for (i = 0; i < 16u; i++) {
+            int32_t x = 16 + (int32_t)i * 14;
+            uint32_t vel = L->st[i] & 127u;
+            if (i >= len) { cv_rect(x + 5, y + 8, 3, 3, pal[0]); continue; }
+            if (vel) cv_rect(x, y, 12, 18, mixc(dimc(col, 110), col, 90u + vel));
+            else { cv_rect(x, y, 12, 1, pal[1]); cv_rect(x, y + 17, 12, 1, pal[1]); cv_rect(x, y, 1, 18, pal[1]); cv_rect(x + 11, y, 1, 18, pal[1]); }
+            if (running && pos == i) cv_rect(x, y + 18, 12, 2, pal[4]);
+        }
+    }
+    cv_blit(0, part ? 94 : 26);
+}
+static void draw_drift(uint32_t part)           /* DRIFT: the acid line (height: the scale degree; bright: accent; a notch: slide) and the five drum rows, a bar under the step it is on */
+{
+    const drift_t *d = &drift_cur;
+    uint32_t i, v, s = mstep & 15u;
+    static const char LB[5][2] = {"K", "B", "R", "H", "O"};
+    cv_begin(240, 64, C_BLACK);
+    if (part == 0u) {
+        for (i = 0; i < 16u; i++) {
+            uint32_t a = d->acid[i];
+            int32_t x = 10 + (int32_t)i * 14;
+            if (a & 0x40u) {
+                int32_t h = 6 + (int32_t)(a & 15u) * 3;
+                cv_rect(x, 56 - h, 12, h, (mute_mask & 1u) ? pal[1] : (a & 0x10u) ? pal[4] : C_A);
+                if (a & 0x20u) cv_rect(x + 12, 56 - h, 2, 4, C_B);
+            } else cv_rect(x + 4, 54, 4, 2, pal[1]);
+            if (running && s == i) cv_rect(x, 59, 12, 3, pal[4]);
+        }
+    } else {
+        for (v = 0; v < 5u; v++) {
+            int32_t y = (int32_t)v * 12;
+            uint16_t col = ((mute_mask >> (v + 1u)) & 1u) ? pal[1] : GCOL(G_LFO);
+            cv_text(1, y, &FONT_S, LB[v], col);
+            for (i = 0; i < 16u; i++) {
+                int32_t x = 10 + (int32_t)i * 14;
+                uint32_t on = ((uint32_t)d->dm[v][i >> 3] >> (i & 7u)) & 1u, ac = ((uint32_t)d->dm[v][2u + (i >> 3)] >> (i & 7u)) & 1u;
+                cv_rect(x, y + 1, 12, 8, on ? (ac ? pal[4] : col) : pal[0]);
+                if (running && s == i) cv_rect(x, y + 10, 12, 1, pal[4]);
+            }
+        }
+    }
+    cv_blit(0, part ? 94 : 26);
 }
 
 static uint32_t isqrt32(uint32_t v)
@@ -1855,7 +2340,8 @@ static void draw_foot(void)
 enum { K_NONE, K_DENS, K_SWING, K_P, K_AB, K_INST, K_TIMB, K_DLY, K_LVL, K_LSPD, K_LDEP, K_BPM, K_STEP, K_TRANS,
        K_THEME, K_ROOT, K_SCALE, K_CHA, K_CHB, K_RSND, K_RSIZ, K_RTON, K_DTM, K_DFB, K_DTN, K_SYNC, K_CHRD, K_VOIC, K_AMODE, K_ABARS, K_ASHP, K_CSRC,
        K_CMODE, K_METER, K_CCIN, K_PCIN, K_PANA, K_PANB, K_LSHP, K_LPHS, K_ENVA, K_ENVD, K_ENVS, K_ENVR, K_POLY, K_WAVE,
-       K_DON, K_DLVL, K_DTONE, K_DDEC, K_DSHD, K_DSPC, K_DTUNE, K_DFOL, K_DSND, K_DCH };
+       K_DON, K_DLVL, K_DTONE, K_DDEC, K_DSHD, K_DSPC, K_DTUNE, K_DFOL, K_DSND, K_DCH,
+       K_LLEN, K_LRATE, K_LROT, K_LPROB, K_LTGT, K_LCH, K_LTR, K_ADEN, K_AACC, K_ASLD, K_ARNG, K_APED, K_ALCK, K_GSTY, K_GDEN, K_GFIL, K_GLCK };
 typedef struct { uint8_t kind, arg; } cell_t;
 
 static const char *const PSHORT[6] = {"MORPH", "REST", "LEGATO", "ENTROP", "HARMNY", "CHAOS"};
@@ -1871,6 +2357,8 @@ static const char *const VOIC_NAME[3] = {"AUTO", "CLOSE", "OPEN"};
 static const char *const CSRC_NAME[3] = {"INT", "EXT", "AUTO"};
 static const char *const CMODE_NAME[3] = {"SOFT", "RICH", "WILD"};
 static const char *const OFFON_NAME[2] = {"OFF", "ON"};
+static const char *const LANE_RATE_NAME[4] = {"1/4", "1/8", "1/16", "1/8."};
+static const char *const LANE_TGT_NAME[8] = {"MELODY", "KICK", "TOM", "BRUSH", "RIM", "HAT", "OPEN", "MIDI"};
 static const char *const AMODE_NAME[4] = {"OFF", "ONCE", "PING", "SAW"};
 static const char *const ASHP_NAME[2] = {"LINEAR", "EASE"};
 
@@ -1881,6 +2369,8 @@ static void cell_text(cell_t c, char *name, char *val, int32_t *bar, uint32_t *s
 {
     scene_t *s = &cur.sc[edit_sc], *v = &cur.sc[c.arg & 1u];
     uint32_t a6 = c.arg % 6u;
+    const lane_t *ln = &lanes_cur.l[lanes_cur.sel % 6u];
+    const drift_t *dr = &drift_cur;
     *bar = -1; *scn = 0; name[0] = 0; val[0] = 0;
     switch (c.kind) {
     case K_DENS: cpy(name, "DENS"); *p_p100(val, cur.density) = 0; *bar = cur.density; break;
@@ -1980,6 +2470,23 @@ static void cell_text(cell_t c, char *name, char *val, int32_t *bar, uint32_t *s
     case K_AMODE: cpy(name, "AUTO"); cpy(val, AMODE_NAME[fxs.amode & 3u]); break;
     case K_ABARS: cpy(name, "BARS"); *p_num(val, 1u << (fxs.abars % 7u)) = 0; break;
     case K_ASHP: cpy(name, "SHAPE"); cpy(val, ASHP_NAME[fxs.ashp & 1u]); break;
+    case K_LLEN: cpy(name, "LENGTH"); *p_num(val, lane_len(lanes_cur.sel)) = 0; *bar = (int32_t)lane_len(lanes_cur.sel) * 255 / 16; break;
+    case K_LRATE: cpy(name, "RATE"); cpy(val, LANE_RATE_NAME[ln->rate & 3u]); break;
+    case K_LROT: cpy(name, "SHIFT"); *p_num(val, ln->rot & 15u) = 0; *bar = (int32_t)(ln->rot & 15u) * 255 / 15; break;
+    case K_LPROB: cpy(name, "CHANCE"); *p_p100(val, ln->prob) = 0; *bar = ln->prob; break;
+    case K_LTGT: cpy(name, "PLAYS"); cpy(val, LANE_TGT_NAME[ln->tgt & 7u]); break;
+    case K_LCH: cpy(name, "CH"); *p_num(val, (uint32_t)(ln->ch & 15u) + 1u) = 0; break;
+    case K_LTR: cpy(name, "TRANSP"); *p_sig(val, ln->tr) = 0; break;
+    case K_ADEN: cpy(name, "NOTES"); *p_p100(val, dr->aden) = 0; *bar = dr->aden; break;
+    case K_AACC: cpy(name, "ACCENT"); *p_p100(val, dr->aacc) = 0; *bar = dr->aacc; break;
+    case K_ASLD: cpy(name, "SLIDE"); *p_p100(val, dr->asld) = 0; *bar = dr->asld; break;
+    case K_ARNG: cpy(name, "RANGE"); *p_p100(val, dr->arng) = 0; *bar = dr->arng; break;
+    case K_APED: cpy(name, "PEDAL"); *p_p100(val, dr->aped) = 0; *bar = dr->aped; break;
+    case K_ALCK: cpy(name, "LOCK"); cpy(val, OFFON_NAME[dr->lock & 1u]); break;
+    case K_GSTY: cpy(name, "STYLE"); cpy(val, DSTY_NAME[dr->gsty % 6u]); break;
+    case K_GDEN: cpy(name, "HITS"); *p_p100(val, dr->gden) = 0; *bar = dr->gden; break;
+    case K_GFIL: cpy(name, "FILLS"); *p_p100(val, dr->gfil) = 0; *bar = dr->gfil; break;
+    case K_GLCK: cpy(name, "LOCK"); cpy(val, OFFON_NAME[(dr->lock >> 1) & 1u]); break;
     default: break;
     }
 }
@@ -1990,6 +2497,8 @@ static void cell_adj(cell_t c, int32_t d)       /* d: signed clicks, larger when
 {
     scene_t *s = &cur.sc[edit_sc], *v = &cur.sc[c.arg & 1u];
     int32_t sg = d > 0 ? 1 : -1;
+    lane_t *ln = &lanes_cur.l[lanes_cur.sel % 6u];
+    drift_t *dr = &drift_cur;
     switch (c.kind) {
     case K_DENS: adj(&cur.density, d, 3); break;
     case K_SWING: adj(&cur.swing, d, 3); break;
@@ -2055,6 +2564,23 @@ static void cell_adj(cell_t c, int32_t d)       /* d: signed clicks, larger when
     case K_AMODE: fxs.amode = (uint8_t)clampi((int32_t)fxs.amode + sg, 0, 3); auto_arm(); break;
     case K_ABARS: fxs.abars = (uint8_t)clampi((int32_t)fxs.abars + sg, 0, 6); break;
     case K_ASHP: fxs.ashp = sg > 0 ? 1u : 0u; break;
+    case K_LLEN: ln->len = (uint8_t)clampi((int32_t)lane_len(lanes_cur.sel) + sg, 1, 16); break;
+    case K_LRATE: ln->rate = (uint8_t)clampi((int32_t)(ln->rate & 3u) + sg, 0, 3); break;
+    case K_LROT: ln->rot = (uint8_t)clampi((int32_t)(ln->rot & 15u) + sg, 0, 15); break;
+    case K_LPROB: adj(&ln->prob, d, 3); break;
+    case K_LTGT: ln->tgt = (uint8_t)clampi((int32_t)(ln->tgt & 7u) + sg, 0, 7); break;
+    case K_LCH: ln->ch = (uint8_t)clampi((int32_t)(ln->ch & 15u) + sg, 0, 15); break;
+    case K_LTR: ln->tr = (int8_t)clampi((int32_t)ln->tr + sg, -24, 24); break;
+    case K_ADEN: adj(&dr->aden, d, 3); break;
+    case K_AACC: adj(&dr->aacc, d, 3); break;
+    case K_ASLD: adj(&dr->asld, d, 3); break;
+    case K_ARNG: adj(&dr->arng, d, 3); break;
+    case K_APED: adj(&dr->aped, d, 3); break;
+    case K_ALCK: dr->lock = (uint8_t)(sg > 0 ? dr->lock | 1u : dr->lock & ~1u); break;
+    case K_GSTY: { uint8_t was = dr->gsty; dr->gsty = (uint8_t)clampi((int32_t)(dr->gsty % 6u) + sg, 0, 5); if (dr->gsty != was) gen_request(2u); break; }    /* a new style: new drums at the next bar */
+    case K_GDEN: adj(&dr->gden, d, 3); break;
+    case K_GFIL: adj(&dr->gfil, d, 3); break;
+    case K_GLCK: dr->lock = (uint8_t)(sg > 0 ? dr->lock | 2u : dr->lock & ~2u); break;
     default: break;
     }
 }
@@ -2082,7 +2608,7 @@ static int32_t knob_delta(uint32_t id, int32_t e)   /* a fast turn takes bigger 
 }
 
 /* ---- pages: two halves of four cells; the knobs 1-4 turn the cells of the lit half; the buttons step through */
-static const char *const GROUP_NAME[6] = {"HOME", "FX", "LFO", "GLO", "ENV", "DRUM"};
+static const char *const GROUP_NAME[8] = {"HOME", "FX", "LFO", "GLO", "ENV", "DRUM", "LANE", "GEN"};
 typedef struct { uint8_t group, pos, flags; const char *tab; cell_t c[4]; } half_t;       /* flags 1: only shown (the knobs do not go to it, SELECT skips it) */
 #define LF(i, nm) {G_LFO, 0, 1, nm, {{K_WAVE, i}, {K_NONE, 0}, {K_NONE, 0}, {K_NONE, 0}}}, \
                   {G_LFO, 1, 0, nm, {{K_LSHP, i}, {K_LSPD, i}, {K_LDEP, i}, {K_LPHS, i}}}
@@ -2108,6 +2634,13 @@ static const half_t HALF[] = {
     {G_DRUM, 0, 0, "KIT", {{K_DON, 0}, {K_DLVL, 0}, {K_DTONE, 0}, {K_DDEC, 0}}},
     {G_DRUM, 1, 0, "FEEL", {{K_DSHD, 0}, {K_DSPC, 0}, {K_DSHD, 1}, {K_DSPC, 1}}},
     {G_DRUM, 0, 0, "TUNING", {{K_DTUNE, 0}, {K_DFOL, 0}, {K_DSND, 0}, {K_DCH, 0}}},
+    {G_LANE, 0, 0, "TIMING", {{K_LLEN, 0}, {K_LRATE, 0}, {K_LROT, 0}, {K_LPROB, 0}}},               /* LANES: the lane picked with the upper keys 1-6 */
+    {G_LANE, 1, 0, "OUTPUT", {{K_LTGT, 0}, {K_LCH, 0}, {K_LTR, 0}, {K_NONE, 0}}},
+    {G_LANE, 0, 0, "FEEL", {{K_DENS, 0}, {K_SWING, 0}, {K_NONE, 0}, {K_NONE, 0}}},
+    {G_GEN, 0, 0, "ACID", {{K_ADEN, 0}, {K_AACC, 0}, {K_ASLD, 0}, {K_ARNG, 0}}},                 /* DRIFT: the generators' dials */
+    {G_GEN, 1, 0, "ACID 2", {{K_APED, 0}, {K_ALCK, 0}, {K_NONE, 0}, {K_NONE, 0}}},
+    {G_GEN, 0, 0, "DRUMS", {{K_GSTY, 0}, {K_GDEN, 0}, {K_GFIL, 0}, {K_GLCK, 0}}},
+    {G_GEN, 0, 0, "FEEL", {{K_SWING, 0}, {K_NONE, 0}, {K_NONE, 0}, {K_NONE, 0}}},
 };
 #define NHALF ((int32_t)(sizeof HALF / sizeof HALF[0]))
 static int32_t cur_half = -1;                   /* -1: the performance screen */
@@ -2139,9 +2672,12 @@ static int32_t page_of(int32_t h)               /* 0-based page of half h in its
     for (i = 0; i <= h; i++) if (HALF[i].group == HALF[h].group && HALF[i].pos == 0) n++;
     return n;
 }
+static uint32_t home_group(void) { return glob.model == MODEL_LANES ? G_LANE : glob.model == MODEL_DRIFT ? G_GEN : G_HOME; }   /* the pages of the model that runs */
+static int32_t auto_half(void) { int32_t h = group_first(home_group()); return glob.model == MODEL_FORMATION ? 1 : h; }       /* the page a knob opens from the performance screen */
 static void goto_group(uint32_t g)              /* a group's button: into its pages, and out again from them (SELECT goes through them) */
 {
     int32_t i, h;
+    if (g == G_HOME) g = home_group();
     if (cur_half >= 0 && HALF[cur_half].group == g) { cur_half = -1; return; }
     h = group_first(g);
     if (g == G_FX || g == G_ENV)                /* these open on the voice you are editing */
@@ -2162,7 +2698,7 @@ static uint32_t half_voice(int32_t h)           /* the voice a half is about: 0 
 }
 
 /* ---- the other screens: the menus (SELECT knob) with rows of label, value, bar */
-enum { V_PERF, V_SCALE, V_COPY, V_CHAIN, V_SYS, V_SYS2, V_PAGE, V_SLOTS, V_IDLE };      /* (SELECT goes through V_SCALE .. V_SYS2 in this order) */
+enum { V_PERF, V_MODEL, V_SCALE, V_COPY, V_CHAIN, V_SYS, V_SYS2, V_PAGE, V_SLOTS, V_IDLE };      /* (SELECT goes through V_MODEL .. V_SYS2 in this order) */
 static uint8_t view, view_drawn = 255;
 static uint8_t menu_pg, copy_act, copy_slot, chain_sel, save_mode, recall_mode, tr_view;
 static uint32_t tr_t0;
@@ -2173,6 +2709,7 @@ typedef struct { char label[16], value[16]; int16_t bar; uint8_t hl; } row_t;
 static const char *view_title(void)
 {
     switch (view) {
+    case V_MODEL: return "MODEL";
     case V_SCALE: return "SCALE";
     case V_COPY: return "COPY INIT";
     case V_CHAIN: return "CHAIN";
@@ -2187,6 +2724,10 @@ static void setval_n(row_t *r, uint32_t v) { char *p = p_num(r->value, v); *p = 
 static uint32_t view_row(uint32_t i, row_t *r)  /* 0: no such row */
 {
     switch (view) {
+    case V_MODEL:
+        if (i == 0) { setrow(r, "MODEL", -1, 1); setval_s(r, MODEL_NAME[glob.model % 4u]); return 1; }
+        if (i == 1) { setrow(r, "PLAYS", -1, 0); setval_s(r, glob.model == MODEL_LANES ? "6 LANES" : glob.model == MODEL_DRIFT ? "GENERATORS" : "ARP + SEQ"); return 1; }
+        return 0;
     case V_SCALE:
         if (i == 0) { setrow(r, "ROOT", -1, 0); setval_s(r, ROOT_NAME[cur.root % 12u]); return 1; }
         if (i == 1) { setrow(r, "SCALE", -1, 0); setval_s(r, SCALE_NAME[cur.scale % 10u]); return 1; }
@@ -2299,6 +2840,23 @@ static const char *help_text(cell_t c)
     case K_DFOL: return "The kick moves to the fifth when the melody leaves the chord.";
     case K_DSND: return "How much of the drums goes into the reverbs.";
     case K_DCH: return "The MIDI channel the drums send on (10 is the usual).";
+    case K_LLEN: return "How many steps this lane plays before it starts again. Lanes of other lengths drift against each other.";
+    case K_LRATE: return "How long one step of this lane lasts: a quarter, an eighth, a sixteenth or a dotted eighth.";
+    case K_LROT: return "Starts the lane this many steps in.";
+    case K_LPROB: return "The chance each step of this lane sounds.";
+    case K_LTGT: return "What the lane plays: the melody voices, one drum voice, or only MIDI.";
+    case K_LCH: return "The MIDI channel this lane sends on.";
+    case K_LTR: return "Moves this lane up or down in semitones.";
+    case K_ADEN: return "How many steps of the acid line carry a note. Used at the next new line.";
+    case K_AACC: return "How many notes are accented. Used at the next new line.";
+    case K_ASLD: return "How many notes slide into the next. Used at the next new line.";
+    case K_ARNG: return "How far from the key note the line may go.";
+    case K_APED: return "How often the line comes back to the key note.";
+    case K_ALCK: return "On: the acid line stays as it is, whatever you generate.";
+    case K_GSTY: return "The feel of the drum patterns. A new style makes a new pattern.";
+    case K_GDEN: return "How many hits the drum patterns have.";
+    case K_GFIL: return "The chance of a tom fill at the end of every fourth bar.";
+    case K_GLCK: return "On: the drum pattern stays as it is, whatever you generate.";
     default: return "";
     }
 }
@@ -2380,7 +2938,11 @@ static void draw_slots(void)                    /* the 16 preset slots: filled =
         char t[4], *q = p_num(t, i + 1u);
         uint16_t c = i == glob.slot ? pal[4] : C_A;
         *q = 0;
-        if (slot_used(i)) { cv_rect(x, y, 24, 24, c); cv_text(x + 12 - text_w(&FONT_S, t) / 2, y + 4, &FONT_S, t, C_BLACK); }
+        if (slot_used(i)) {
+            cv_rect(x, y, 24, 24, c); cv_text(x + 12 - text_w(&FONT_S, t) / 2, y + 4, &FONT_S, t, C_BLACK);
+            if (bank.s[i].model == MODEL_LANES) cv_rect(x + 10, y + 18, 4, 3, C_BLACK);                       /* a dot: LANES, two: DRIFT */
+            else if (bank.s[i].model == MODEL_DRIFT) { cv_rect(x + 7, y + 18, 4, 3, C_BLACK); cv_rect(x + 13, y + 18, 4, 3, C_BLACK); }
+        }
         else {
             cv_rect(x, y, 24, 1, pal[1]); cv_rect(x, y + 23, 24, 1, pal[1]); cv_rect(x, y, 1, 24, pal[1]); cv_rect(x + 23, y, 1, 24, pal[1]);
             cv_text(x + 12 - text_w(&FONT_S, t) / 2, y + 4, &FONT_S, t, pal[1]);
@@ -2388,7 +2950,8 @@ static void draw_slots(void)                    /* the 16 preset slots: filled =
     }
     cv_blit(0, 92);
     draw_text_box(0, 164, 240, &FONT_S, save_mode ? "PRESS A LOWER KEY 1-16" : "KEY 1-16 RECALLS THAT SLOT", pal[3], 1);
-    draw_text_box(0, 182, 240, &FONT_S, "FILLED = SAVED  BRIGHT = LAST", pal[2], 1);
+    draw_text_box(0, 180, 240, &FONT_S, "FILLED = SAVED  BRIGHT = LAST", pal[2], 1);
+    draw_text_box(0, 192, 240, &FONT_S, "1 DOT LANES  2 DOTS DRIFT", pal[2], 1);
     draw_text_box(0, 206, 240, &FONT_S, save_mode ? "SAVE AGAIN TO CANCEL" : "HOLD SAVE TO LEAVE", pal[2], 1);
 }
 
@@ -2606,7 +3169,7 @@ static void draw_tick(void)
         foot_sig = 0; morph_sig = 0; slots_sig = 0; pg_sig[0] = pg_sig[1] = 0; help_drawn = 0;
         t_anim = 0; tr_pg = -1;
         if (view == V_IDLE) { form_t0 = fm1_ms; form_init = 0; }
-        if (view == V_SCALE || view == V_COPY || view == V_CHAIN || view == V_SYS || view == V_SYS2) draw_text_box(0, 18, 240, &FONT_L, view_title(), C_A, 1);
+        if (view == V_MODEL || view == V_SCALE || view == V_COPY || view == V_CHAIN || view == V_SYS || view == V_SYS2) draw_text_box(0, 18, 240, &FONT_L, view_title(), C_A, 1);
         return;
     }
     if (view == V_IDLE) { form_job(0); return; }
@@ -2622,6 +3185,8 @@ static void draw_tick(void)
             hs[0] = (char)(edit_sc + 1u); hs[1] = (char)(cur.mode + 1u); hs[2] = (char)(latch + 1u);
             hs[3] = (char)(cur.poly + 1u + 2u * auto_roll + 4u * rec_state + 12u * chain_on + 24u * cur.dr_on); hs[4] = (char)(frozen + 1u + 2u * (bpm_get(&cur) >> 8)); hs[5] = (char)(bpm_get(&cur) & 255u);
             hs[6] = (char)(1u + glob.theme); hs[7] = 0;
+            if (glob.model == MODEL_LANES) { hs[1] = (char)(20u + lanes_cur.sel % 6u); hs[2] = (char)(1u + (mute_mask & 63u)); }
+            else if (glob.model == MODEL_DRIFT) { hs[1] = (char)(40u + drift_cur.lock + 4u * (gen_pend != 0u) + 8u * (held_n != 0u)); hs[2] = 1; }
             if (memcmp(head_cache, hs, 7) != 0) { memcpy(head_cache, hs, 8); draw_head(); return; }
         } else {
             int32_t lit = cur_half, top = lit - HALF[lit].pos;
@@ -2665,9 +3230,14 @@ static void draw_tick(void)
               if (m != morph_sig) { morph_sig = m; draw_morph(); return; }
               if (f != foot_sig) { foot_sig = f; draw_foot(); return; }
           } }
-        if (view == V_PERF) {
+        if (view == V_PERF && glob.model == MODEL_FORMATION) {
             if (fm1_ms - t_anim >= 70u) { t_anim = fm1_ms; gyaw += 0x01400000u; draw_globe_hud(); return; }
             if (fm1_ms - t_tower >= 45u) { t_tower = fm1_ms; draw_towers(); return; }
+        } else if (view == V_PERF && fm1_ms - t_anim >= 45u) {                      /* LANES and DRIFT: half of the picture a call */
+            static uint8_t part;
+            t_anim = fm1_ms; part ^= 1u;
+            if (glob.model == MODEL_LANES) draw_lanes(part); else draw_drift(part);
+            return;
         }
         return;
     }
@@ -2720,7 +3290,7 @@ static void do_copy(void)
     case 0: cur.sc[1] = cur.sc[0]; hud("COPIED", "A TO B", -1); flash(KEY_LED(BLACK_KEY[8]), 3); flash(KEY_LED(BLACK_KEY[9]), 3); break;
     case 1: cur.sc[0] = cur.sc[1]; hud("COPIED", "B TO A", -1); flash(KEY_LED(BLACK_KEY[8]), 3); flash(KEY_LED(BLACK_KEY[9]), 3); break;
     case 2: scene_init(&cur.sc[edit_sc], (int)edit_sc); hud("INIT", edit_sc ? "SCENE B" : "SCENE A", -1); flash(KEY_LED(BLACK_KEY[8 + edit_sc]), 3); break;
-    case 3: preset_init(&cur); mot_on = 0; hud("INIT", "ALL", -1); flash(KEY_LED(BLACK_KEY[8]), 3); flash(KEY_LED(BLACK_KEY[9]), 3); break;
+    case 3: model_init(); mot_on = 0; hud("INIT", "ALL", -1); flash(KEY_LED(BLACK_KEY[8]), 3); flash(KEY_LED(BLACK_KEY[9]), 3); break;
     case 4:                                                                       /* one saved slot: emptied */
         bank_open();
         memset(&bank.s[copy_slot & 15u], 0, sizeof bank.s[0]);
@@ -2741,8 +3311,13 @@ static void do_copy(void)
 static void save_slot(uint32_t slot)
 {
     bank_open();
-    cur.used |= 1u;                             /* (the other bits of used are the tempo's) */
-    slot_put((uint32_t)slot, MODEL_FORMATION, &cur, sizeof cur);
+    model_sync_out();
+    if (glob.model == MODEL_LANES) slot_put((uint32_t)slot, MODEL_LANES, &lanes_cur, sizeof lanes_cur);
+    else if (glob.model == MODEL_DRIFT) slot_put((uint32_t)slot, MODEL_DRIFT, &drift_cur, sizeof drift_cur);
+    else {
+        cur.used |= 1u;                         /* (the other bits of used are the tempo's) */
+        slot_put((uint32_t)slot, MODEL_FORMATION, &cur, sizeof cur);
+    }
     glob.slot = (uint8_t)slot;
     bank_save();
     flash(KEY_LED(WHITE_KEY[slot]), 1);
@@ -2788,7 +3363,7 @@ static void leds(uint32_t lit_notes)
     led(BTN_FX, g == G_FX);
     led(BTN_LFO, g == G_LFO);
     led(BTN_GLO, g == G_GLO);
-    led(BTN_HOME, g < 0 || g == G_HOME || g == G_DRUM);
+    led(BTN_HOME, g < 0 || g == G_HOME || g == G_DRUM || g >= (int32_t)G_LANE);
     led(BTN_SAVE, save_mode ? blink : recall_mode);
     led(BTN_OCT_DOWN, cur.oct < 0);
     led(BTN_OCT_UP, cur.oct > 0);
@@ -2803,6 +3378,25 @@ static void leds(uint32_t lit_notes)
     led(KEY_LED(BLACK_KEY[8]), edit_sc == 0);
     led(KEY_LED(BLACK_KEY[9]), edit_sc == 1);
     led(KEY_LED(BLACK_KEY[10]), mute_mask != 0);
+    if (glob.model == MODEL_LANES) {                                            /* the lower keys are the steps of the lane picked, the upper keys 1-6 the lanes */
+        const lane_t *L = &lanes_cur.l[lanes_cur.sel % 6u];
+        uint32_t len = lane_len(lanes_cur.sel);
+        if (!slots)
+            for (i = 0; i < 16u; i++) led(KEY_LED(WHITE_KEY[i]), (i < len && (L->st[i] & 127u)) ? !(running && lane_pos[lanes_cur.sel % 6u] == i) : (running && lane_pos[lanes_cur.sel % 6u] == i && i < len));
+        for (i = 0; i < 8u; i++) led(KEY_LED(BLACK_KEY[i]), i >= 6u ? 0 : ((mute_mask >> i) & 1u) ? (int)(blink && i == (uint32_t)(lanes_cur.sel % 6u)) : i == (uint32_t)(lanes_cur.sel % 6u));
+        led(BTN_SEQ, g == G_LANE);
+        led(BTN_ARP, 0);
+    } else if (glob.model == MODEL_DRIFT) {                                     /* the upper keys 1-8: new acid, new drums, change acid, change drums, commit, lock acid, lock drums, undo */
+        static const uint8_t PEND[8] = {1, 2, 4, 8, 0, 0, 0, 32};
+        for (i = 0; i < 8u; i++) {
+            int on = PEND[i] ? (gen_pend & PEND[i]) != 0 : i == 5u ? (drift_cur.lock & 1u) != 0 : i == 6u ? (drift_cur.lock & 2u) != 0 : 0;
+            led(KEY_LED(BLACK_KEY[i]), on);
+        }
+        led(BTN_SEQ, g == G_GEN);
+        led(BTN_ARP, 0);
+        led(BTN_SEL, (drift_cur.lock & 3u) == 3u);
+        led(BTN_EDIT, auto_roll);
+    }
 }
 
 
@@ -2836,7 +3430,6 @@ static saved8_t sv;
 
 static void app_init(void)
 {
-    uint32_t i;
     preset_init(&cur);
     theme_set(0);
     globe_init();
@@ -2881,15 +3474,15 @@ static void app_init(void)
     bt_init(sv.bt);
     if (sv.ver == 1u) {
         cur = sv.f; glob.theme = sv.theme % NTHEME; glob.ch[0] = sv.ch0 & 15u; glob.ch[1] = sv.ch1 & 15u; glob.ch[2] = sv.ch2 & 15u; glob.slot = sv.slot & 15u;
-        bpm_set(&cur, (int32_t)bpm_get(&cur));
-        cur.div &= 3u; cur.scale %= 10u; cur.root %= 12u; cur.oct = (int8_t)clampi(cur.oct, -3, 3);
-        cur.tr = (int8_t)clampi(cur.tr, -12, 12);
-        for (i = 0; i < 6u; i++) if (cur.lfo_rate[i] > 8u) cur.lfo_rate[i] = 0;
-        for (i = 0; i < 2u; i++) { cur.sc[i].dtime &= 3u; if (cur.sc[i].dfb > 230u) cur.sc[i].dfb = 230u; }
+        cur_clean();
         theme_set(glob.theme);
         glob.model = (sv.model >= MODEL_FORMATION && sv.model <= MODEL_DRIFT) ? sv.model : MODEL_FORMATION;
         lanes_cur = sv.l; drift_cur = sv.d;
-    } else { lanes_init(&lanes_cur); drift_init(&drift_cur); }
+        lanes_clean();
+        form_stash = cur;
+        if (glob.model != MODEL_FORMATION) { cur_from_core(glob.model == MODEL_LANES ? &lanes_cur.c : &drift_cur.c); cur_clean(); }       /* (the model that ran when it was switched off) */
+    } else { lanes_init(&lanes_cur); drift_init(&drift_cur); form_stash = cur; }
+    mstep = 0xFFFFFFFFu; lanes_reset();
     colours_update();
     weights();
     lcd_fill(0, 0, 240, 240, C_BLACK);
@@ -2966,13 +3559,56 @@ static int cell_fast(uint32_t k)                /* the cells that take bigger st
 {
     return k == K_P || k == K_DENS || k == K_SWING || k == K_LDEP || k == K_TIMB || k == K_DLY || k == K_LVL || k == K_BPM || k == K_RSND || k == K_RSIZ ||
            k == K_RTON || k == K_DFB || k == K_DTN || k == K_PANA || k == K_PANB || (k >= K_ENVA && k <= K_ENVR) ||
-           k == K_DLVL || k == K_DTONE || k == K_DDEC || k == K_DSHD || k == K_DSPC || k == K_DSND;
+           k == K_DLVL || k == K_DTONE || k == K_DDEC || k == K_DSHD || k == K_DSPC || k == K_DSND ||
+           k == K_LPROB || k == K_ADEN || k == K_AACC || k == K_ASLD || k == K_ARNG || k == K_APED || k == K_GDEN || k == K_GFIL;
+}
+
+static void lane_step_toggle(uint32_t k)        /* a step key tapped: the step of the lane picked turns on (at a medium velocity) or off */
+{
+    lane_t *L = &lanes_cur.l[lanes_cur.sel % 6u];
+    char t[16], *p = p_str(t, "STEP ");
+    k &= 15u;
+    L->st[k] = (L->st[k] & 127u) ? 0u : 90u;
+    p = p_num(p, k + 1u); *p = 0;
+    hud(t, (L->st[k] & 127u) ? "ON" : "OFF", -1);
+}
+static void lane_knob(uint32_t i, int32_t e)    /* a step key held: knob 1 is that step's velocity, knob 2 its pitch (a scale degree above or below the root) */
+{
+    lane_t *L = &lanes_cur.l[lanes_cur.sel % 6u];
+    uint32_t k, first = 16;
+    int32_t sg = e > 0 ? 1 : -1;
+    for (k = 0; k < 16u; k++) {
+        if (!((lane_hold >> k) & 1u)) continue;
+        lane_tch |= (uint16_t)(1u << k);
+        if (!(L->st[k] & 127u)) L->st[k] = 90;
+        if (i == 0u) L->st[k] = (uint8_t)clampi((int32_t)(L->st[k] & 127u) + e * 4, 1, 127);
+        else lane_set_off(L, k, lane_off(L, k) + sg);
+        if (first > 15u) first = k;
+    }
+    if (first > 15u) return;
+    if (i == 0u) hud_num("STEP VELOCITY", (int32_t)(L->st[first] & 127u), 0);
+    else hud_num("STEP DEGREE", lane_off(L, first), 1);
+}
+static void drift_ukey(uint32_t k)              /* DRIFT's upper keys 1-8 */
+{
+    drift_t *d = &drift_cur;
+    flash(KEY_LED(BLACK_KEY[k & 7u]), 3);
+    switch (k) {
+    case 0: gen_request(1u); hud("ACID", (d->lock & 1u) ? "LOCKED" : "NEW LINE", -1); break;
+    case 1: gen_request(2u); hud("DRUMS", (d->lock & 2u) ? "LOCKED" : "NEW PATTERN", -1); break;
+    case 2: gen_request(4u); hud("ACID", (d->lock & 1u) ? "LOCKED" : "CHANGED", -1); break;
+    case 3: gen_request(8u); hud("DRUMS", (d->lock & 2u) ? "LOCKED" : "CHANGED", -1); break;
+    case 4: drift_commit(); hud("COMMIT", "TO LANES", -1); break;
+    case 5: d->lock ^= 1u; hud("LOCK ACID", (d->lock & 1u) ? "ON" : "OFF", -1); break;
+    case 6: d->lock ^= 2u; hud("LOCK DRUMS", (d->lock & 2u) ? "ON" : "OFF", -1); break;
+    default: gen_request(32u); hud("UNDO", "LAST CHANGE", -1); break;
+    }
 }
 
 static void app_step(void)                      /* one pass of the main loop (a browser calls it by itself) */
 {
     static uint32_t prev, dirty, t_change, save_t0, save_down, save_long, arp_t0, arp_down, arp_long, edit_t0, edit_down,
-                    edit_long, t_ui, mute_t0, play_t0, play_down, play_long, panic_until, rec_t0, rec_down, rec_long, home_t0, home_down, home_long;
+                    edit_long, t_ui, mute_t0, mute_used, play_t0, play_down, play_long, panic_until, rec_t0, rec_down, rec_long, home_t0, home_down, home_long;
     static uint8_t liven[27], booted;
     uint32_t k, keys, down, up, rel, b, now, lit = 0, kk;
     uint8_t st, d1, d2;
@@ -3038,29 +3674,48 @@ static void app_step(void)                      /* one pass of the main loop (a 
                 pi_mask |= (uint16_t)(1u << k);
                 hud(PI_NAME[k], pi_voice == 0u ? "A" : pi_voice == 1u ? "B" : "A+B", -1);
                 hud_scn = pi_voice == 0u ? 1u : pi_voice == 1u ? 2u : 0u;
+            } else if (glob.model == MODEL_LANES) {                      /* LANES: the lower keys are the sixteen steps of the lane picked: tap toggles, hold and turn knob 1 or 2 edits */
+                lane_hold |= (uint16_t)(1u << k); lane_tch &= (uint16_t)~(1u << k);
             } else {
                 liven[k] = (uint8_t)clampi((int32_t)note, 0, 127);
                 key_note(liven[k], 1);
             }
         }
         if (up & bit) {
+            if ((lane_hold >> k) & 1u) {
+                if (!((lane_tch >> k) & 1u)) { lane_step_toggle(k); dirty = 1; t_change = fm1_ms; }
+                lane_hold &= (uint16_t)~(1u << k);
+            }
             pi_mask &= (uint16_t)~(1u << k);
             if (liven[k]) { key_note(liven[k], 0); liven[k] = 0; }
         }
     }
     for (k = 0; k < 11u; k++) {
         uint32_t bit = 1u << BLACK_KEY[k];
+        if (glob.model != MODEL_FORMATION && k < 8u) {                  /* LANES: the lane to edit; DRIFT: generate, change, commit, lock, undo; held with MUTE: mutes that lane or part */
+            if (down & bit) {
+                if (hold_step_mask & (1u << 10)) {
+                    char t[16], *p = p_str(t, glob.model == MODEL_LANES ? "LANE " : "PART ");
+                    mute_mask ^= (uint8_t)(1u << k); mute_used = 1; dirty = 1; t_change = fm1_ms;
+                    p = p_num(p, k + 1u); *p = 0;
+                    hud(t, ((mute_mask >> k) & 1u) ? "MUTED" : "ON", -1);
+                } else if (glob.model == MODEL_LANES) {
+                    if (k < 6u) { lanes_cur.sel = (uint8_t)k; dirty = 1; t_change = fm1_ms; hud_num("LANE", (int32_t)k + 1, 0); }
+                } else drift_ukey(k);
+            }
+            continue;
+        }
         if (down & bit) {
             if (k < 8u) hold_step_mask |= 1u << k;
             else if (k == 8u || k == 9u) { edit_sc = (uint8_t)(k - 8u); hud("EDIT", edit_sc ? "SCENE B" : "SCENE A", -1); hud_scn = (uint8_t)(edit_sc + 1u); }
-            else { mute_t0 = fm1_ms; hold_step_mask |= 1u << 10; }
+            else { mute_t0 = fm1_ms; mute_used = 0; hold_step_mask |= 1u << 10; }
         }
         if (up & bit) {
             if (k < 8u) {
-                if (hold_step_mask & (1u << 10)) { mute_mask ^= (uint8_t)(1u << k); dirty = 1; t_change = fm1_ms; }
+                if (hold_step_mask & (1u << 10)) { mute_mask ^= (uint8_t)(1u << k); mute_used = 1; dirty = 1; t_change = fm1_ms; }
                 hold_step_mask &= ~(1u << k);
             } else if (k == 10u) {
-                if (fm1_ms - mute_t0 < 500u && !(hold_step_mask & 0xFFu)) { mute_mask = mute_mask ? 0 : 0xFFu; hud("MUTE", mute_mask ? "ALL" : "OFF", -1); }
+                if (fm1_ms - mute_t0 < 500u && !(hold_step_mask & 0xFFu) && !mute_used) { mute_mask = mute_mask ? 0 : 0xFFu; hud("MUTE", mute_mask ? "ALL" : "OFF", -1); }
                 hold_step_mask &= ~(1u << 10);
                 dirty = 1; t_change = fm1_ms;
             }
@@ -3086,11 +3741,20 @@ static void app_step(void)                      /* one pass of the main loop (a 
         dirty = 1; t_change = fm1_ms;
     }
     if (rel & (1u << BTN_ARP)) {
-        if (!arp_long) { cur.mode = MODE_ARP; hud("MODE", "ARP", -1); dirty = 1; t_change = fm1_ms; }
+        if (!arp_long && glob.model != MODEL_FORMATION) { mstep = 0xFFFFFFFFu; lanes_reset(); hud("RESTART", "FROM THE BAR", -1); }     /* LANES, DRIFT: ARP starts the patterns again at the next step */
+        else if (!arp_long) { cur.mode = MODE_ARP; hud("MODE", "ARP", -1); dirty = 1; t_change = fm1_ms; }
         arp_down = 0;
     }
-    if (b & (1u << BTN_SEQ)) { cur.mode = MODE_SEQ; hud_btn("MODE", "SEQ", BTN_SEQ); dirty = 1; t_change = fm1_ms; }
-    if (b & (1u << BTN_SEL)) { freeze_set(!frozen); hud_btn("FREEZE", frozen ? "ON" : "OFF", BTN_SEL); }
+    if (b & (1u << BTN_SEQ)) {
+        if (glob.model != MODEL_FORMATION) { tr_view = 0; menu_pg = 0; page_auto = 0; goto_group(G_HOME); }       /* LANES, DRIFT: SEQ is the model's pages */
+        else { cur.mode = MODE_SEQ; hud_btn("MODE", "SEQ", BTN_SEQ); dirty = 1; t_change = fm1_ms; }
+    }
+    if (b & (1u << BTN_SEL)) {
+        if (glob.model == MODEL_DRIFT) { drift_cur.lock = (drift_cur.lock & 3u) == 3u ? 0u : 3u; hud_btn("FREEZE", drift_cur.lock ? "BOTH LOCKED" : "UNLOCKED", BTN_SEL); dirty = 1; t_change = fm1_ms; }
+        else if (glob.model == MODEL_LANES) hud_btn("FREEZE", "NOT IN LANES", BTN_SEL);
+        else { freeze_set(!frozen); hud_btn("FREEZE", frozen ? "ON" : "OFF", BTN_SEL); }
+    }
+    if ((b & (1u << BTN_REC)) && glob.model != MODEL_FORMATION) { hud_btn("REC", "FORMATION ONLY", BTN_REC); b &= ~(1u << BTN_REC); rel &= ~(1u << BTN_REC); }
     if (b & (1u << BTN_REC)) { rec_down = 1; rec_t0 = fm1_ms; rec_long = 0; }
     if (rec_down && !rec_long && fm1_ms - rec_t0 > 600u) {                      /* long: put the pattern back as it was before the last capture */
         rec_long = 1;
@@ -3115,11 +3779,13 @@ static void app_step(void)                      /* one pass of the main loop (a 
     if (b & (1u << BTN_EDIT)) { edit_down = 1; edit_t0 = fm1_ms; edit_long = 0; }
     if (edit_down && !edit_long && fm1_ms - edit_t0 > 600u) {                    /* long: auto re-roll each measure */
         edit_long = 1;
-        auto_roll = !auto_roll;
-        hud_btn("AUTO ROLL", auto_roll ? "ON" : "OFF", BTN_EDIT);
+        if (glob.model == MODEL_LANES) { lane_clear(lanes_cur.sel); hud_btn("LANE", "CLEARED", BTN_EDIT); dirty = 1; t_change = fm1_ms; }
+        else { auto_roll = !auto_roll; hud_btn("AUTO ROLL", auto_roll ? "ON" : "OFF", BTN_EDIT); }
     }
     if (rel & (1u << BTN_EDIT)) {
-        if (edit_down && !edit_long) { roll(); flash(KEY_LED(BLACK_KEY[8 + edit_sc]), 3); flash(BTN_EDIT, 3); hud("RANDOMISED", edit_sc ? "SCENE B" : "SCENE A", -1); hud_scn = (uint8_t)(edit_sc + 1u); dirty = 1; t_change = fm1_ms; }
+        if (edit_down && !edit_long && glob.model == MODEL_LANES) { lane_roll(lanes_cur.sel); hud("RANDOMISED", "THIS LANE", -1); flash(BTN_EDIT, 3); dirty = 1; t_change = fm1_ms; }
+        else if (edit_down && !edit_long && glob.model == MODEL_DRIFT) { gen_request(3u); hud("GENERATE", "ACID + DRUMS", -1); flash(BTN_EDIT, 3); }
+        else if (edit_down && !edit_long) { roll(); flash(KEY_LED(BLACK_KEY[8 + edit_sc]), 3); flash(BTN_EDIT, 3); hud("RANDOMISED", edit_sc ? "SCENE B" : "SCENE A", -1); hud_scn = (uint8_t)(edit_sc + 1u); dirty = 1; t_change = fm1_ms; }
         edit_down = 0;
     }
     if (b & ((1u << BTN_FX) | (1u << BTN_LFO) | (1u << BTN_GLO) | (1u << BTN_HOME) | (1u << BTN_ENV))) { tr_view = 0; menu_pg = 0; hud_until = 0; page_auto = 0; }
@@ -3137,7 +3803,7 @@ static void app_step(void)                      /* one pass of the main loop (a 
         if (home_down && !home_long) {
             save_mode = recall_mode = 0;
             if (cur_half >= 0) cur_half = -1;                                    /* from any page: back to the performance screen */
-            else goto_group(G_HOME);
+            else goto_group(G_HOME);                                           /* (the model's own pages: goto_group maps it) */
         }
         home_down = 0;
     }
@@ -3176,7 +3842,7 @@ static void app_step(void)                      /* one pass of the main loop (a 
         int32_t n = e0 < 0 ? -e0 : e0, dir = e0 > 0 ? 1 : -1;                    /* (a fast turn can be a few detents) */
         if (n > 8) n = 8;
         if (cur_half >= 0) { while (n--) cur_half = half_step(cur_half, dir); page_auto = 0; }        /* SELECT goes through the pages of the group */
-        else { menu_pg = (uint8_t)clampi((int32_t)menu_pg + dir * n, 0, 5); tr_view = menu_pg ? (uint8_t)(V_SCALE + menu_pg - 1u) : 0; tr_t0 = fm1_ms; }   /* at home: the menus */
+        else { menu_pg = (uint8_t)clampi((int32_t)menu_pg + dir * n, 0, 6); tr_view = menu_pg ? (uint8_t)(V_MODEL + menu_pg - 1u) : 0; tr_t0 = fm1_ms; }   /* at home: the menus */
     }
     if (e1) { cell_t ab = {K_AB, 0}; cell_adj(ab, knob_delta(1, e1)); cell_overlay(ab); help_set(ab); dirty = 1; t_change = fm1_ms; }      /* the A-to-B crossfade, on every screen */
     if (e6) {
@@ -3194,7 +3860,9 @@ static void app_step(void)                      /* one pass of the main loop (a 
             int32_t dr[4];
             for (i = 0; i < 4; i++) dr[i] = ev[i] > 0 ? 1 : -1;
             tr_t0 = fm1_ms;
-            if (tr_view == V_SCALE) {
+            if (tr_view == V_MODEL) {
+                if (e2) { model_switch((uint32_t)clampi((int32_t)glob.model + dr[0], MODEL_FORMATION, MODEL_DRIFT)); dirty = 1; t_change = fm1_ms; }
+            } else if (tr_view == V_SCALE) {
                 if (e2) cur.root = (uint8_t)clampi((int32_t)cur.root + dr[0], 0, 11);
                 if (e3) cur.scale = (uint8_t)clampi((int32_t)cur.scale + dr[1], 0, 9);
             } else if (tr_view == V_COPY) {
@@ -3222,13 +3890,15 @@ static void app_step(void)                      /* one pass of the main loop (a 
             }
         } else {
             int32_t perf = cur_half < 0;
-            int step_edit = perf && (hold_step_mask & 0xFFu) && ev[0];       /* K1 with a step key held: that step's level */
+            int step_edit = perf && glob.model == MODEL_FORMATION && (hold_step_mask & 0xFFu) && ev[0];       /* K1 with a step key held: that step's level */
+            int lane_edit = perf && glob.model == MODEL_LANES && lane_hold && (ev[0] || ev[1]);                /* LANES: K1, K2 with a step key held: its velocity, its pitch */
             const half_t *h;
-            if (perf && !step_edit) { cur_half = 1; page_auto = 1; }           /* the performance screen turns the RHYTHM cells: they open as a page */
+            if (perf && !step_edit && !lane_edit) { cur_half = auto_half(); page_auto = 1; }           /* the performance screen turns the RHYTHM cells: they open as a page */
             if (page_auto) pg_t0 = fm1_ms;
-            h = &HALF[cur_half];
+            h = &HALF[cur_half < 0 ? 0 : cur_half];
             for (i = 0; i < 4; i++) {
-                cell_t c = h->c[i];
+                cell_t c = cur_half >= 0 ? h->c[i] : (cell_t){K_NONE, 0};
+                if (lane_edit && i < 2 && ev[i]) { lane_knob((uint32_t)i, ev[i]); continue; }
                 if (!ev[i] || c.kind == K_NONE || c.kind == K_WAVE) continue;
                 if (step_edit && i == 0) {
                     uint32_t first = 8;
@@ -3257,7 +3927,7 @@ static void app_step(void)                      /* one pass of the main loop (a 
 
     /* --- bookkeeping: the screens that leave by themselves, the sound's settings, the screen */
     if (tr_view && fm1_ms - tr_t0 > 2500u) { tr_view = 0; menu_pg = 0; }
-    if (page_auto && fm1_ms - pg_t0 > 1800u) { page_auto = 0; if (cur_half == 1) cur_half = -1; }   /* the page a knob opened closes by itself */
+    if (page_auto && fm1_ms - pg_t0 > 1800u) { page_auto = 0; if (cur_half == auto_half()) cur_half = -1; }   /* the page a knob opened closes by itself */
     if (cur_half >= 0 && !page_auto && fm1_ms - pg_t0 > 10000u) cur_half = -1;                      /* a page you have left alone for 10 s: back to the performance screen */
     idle_on = (fxs.idle && !tr_view && cur_half < 0 && !save_mode && !recall_mode && boot_done && fm1_ms - touch_ms > IDLE_MS[fxs.idle & 3u]) ? 1u : 0u;      /* nothing touched for a while: the formation screen */
     if (!(cur_half >= 0 && HALF[cur_half].group == G_FX)) pi_mask = 0;                              /* the punch-ins are only on the FX pages */
@@ -3273,7 +3943,8 @@ static void app_step(void)                      /* one pass of the main loop (a 
 
     if (bt_kept(sv.bt)) { dirty = 1; t_change = fm1_ms; }                       /* the radio's address and trims copy: saved with the settings */
     if (dirty && !busy && fm1_ms - t_change > 2000u) {                          /* save when silent: an erase stalls the sound */
-        sv.f = cur; sv.l = lanes_cur; sv.d = drift_cur; sv.model = glob.model; sv.ver = 1; sv.theme = glob.theme; sv.ch0 = glob.ch[0]; sv.ch1 = glob.ch[1]; sv.ch2 = glob.ch[2]; sv.slot = glob.slot;
+        model_sync_out();
+        sv.f = glob.model == MODEL_FORMATION ? cur : form_stash; sv.l = lanes_cur; sv.d = drift_cur; sv.model = glob.model; sv.ver = 1; sv.theme = glob.theme; sv.ch0 = glob.ch[0]; sv.ch1 = glob.ch[1]; sv.ch2 = glob.ch[2]; sv.slot = glob.slot;
         fx_save(sv.fx);
         memcpy(sv.chain, chain, CHAIN_N);
         settings_save(&sv, sizeof sv);
