@@ -1,0 +1,19 @@
+# Formation host test: the scenes. FORMATION first (PLAY), then LANES, then DRIFT via the MODEL menu (SELECT 6 clicks, knob 1).
+3000 btn 12
+3020 btnup 12
+4500 shot
+5000 keys 0x10000
+5050 keys 0
+5500 shot
+6000 enc 0 6
+6100 enc 2 1
+7200 shot
+7300 enc 0 -6
+8500 shot
+9000 enc 0 6
+9100 enc 2 1
+10500 shot
+10600 enc 0 -6
+11500 shot
+12500 shot
+13000 end
