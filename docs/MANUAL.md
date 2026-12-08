@@ -241,3 +241,10 @@ As before.
 * **ACID** makes a line of sixteen steps (notes, rests, accents, slides) that walks the scale; **DRUMS** make kick, brush, rim, hat and open hat patterns from the chances of a style (STEADY, BROKEN, HALF, SKIP, SPARSE, BUSY), drawn again each time, with a tom fill at the end of every fourth bar. Held keys carry the acid line to their key.
 * **Upper keys 1-8**: new acid, new drums, change a few steps of the acid, change a few steps of the drums, COMMIT (writes the acid line into lane 1 and the five drums into lanes 2-6 of LANES), lock the acid, lock the drums, undo. While it plays, a change waits for the next bar (the header shows ".."). **EDIT** tap = new acid and drums, hold = AUTO ROLL (every fourth bar a few steps change). **SEL** locks or unlocks both. **ARP** starts again from the bar.
 * The dials (HOME / SEQ pages): NOTES, ACCENT, SLIDE, RANGE, PEDAL for the acid; STYLE, HITS, FILLS for the drums. They shape the next new pattern; a new STYLE makes new drums at once (next bar).
+
+### Scenes (the new look of the performance screens)
+The performance screen of each model is now a full-screen picture that the music draws, a new frame every 60 ms. The steps are the scenery.
+* **FORMATION**: a night sky, the eight steps as towers (their height the step level), the moon moving from A's side to B's as you crossfade, sparks leaving the tower that sounds.
+* **LANES**: six ribbons, one per lane. A step that is on is a bead and lifts the ribbon (higher for a harder step); a ring runs along each lane and a note flares a glow. The lane picked is drawn thicker and its number lit.
+* **DRIFT**: the acid line is a ridge of hills (a rest a valley, an accent a lit summit) with a firefly running along it. The drums are constellations: hats, open hats, rims and brushes each have a row of stars at the steps that sound, and the kick makes the sun swell.
+The header, the crossfade bar and the messages sit over the picture. The knob pages and menus are unchanged. SELECT six clicks, **knob 2** on the MODEL screen switches between SCENES and the PLAIN screens of before (it is not saved: every power-on starts with SCENES).

@@ -1173,6 +1173,8 @@ static void drum_step(void)
 static const uint8_t LANE_DIV[4] = {4, 2, 1, 3};            /* the steps a lane step lasts: 1/4, 1/8, 1/16, dotted 1/8 at STEP 1/16 */
 static const uint8_t DRV[5] = {DR_KICK, DR_BRUSH, DR_RIM, DR_HAT, DR_OPEN};          /* DRIFT's drum voices */
 static uint8_t lane_pos[6];                     /* where each lane is (for the screen) */
+static uint8_t scenes_on = 1;                   /* the MODEL menu's knob 2: 0 is the plain screens */
+static uint8_t sc_pulse[8];                     /* the scenes: how freshly something sounded (255, then fading): a lane; in DRIFT 0 the acid line, 1 .. 5 the drums */
 static uint16_t lane_hold, lane_tch;            /* the step keys held, and those whose knobs were turned meanwhile (a tap toggles the step; a hold edits it) */
 static uint8_t gen_pend;                        /* DRIFT: what waits for the next bar: 1 new acid, 2 new drums, 4 change a little of the acid, 8 of the drums, 32 undo */
 static uint32_t bar_n;
@@ -1260,6 +1262,7 @@ static void lane_play(uint32_t li, uint32_t pos, uint32_t vel)
     }
     hit_ticks = fm1_ticks();
     hit_n++;
+    sc_pulse[li % 6u] = 255;
 }
 static void lanes_step(void)
 {
@@ -1451,12 +1454,14 @@ static void drift_step(void)
         note_vel = 127;
         hit_ticks = fm1_ticks();
         hit_n++;
+        sc_pulse[0] = 255;
     }
     for (v = 0; v < 5u; v++) {                  /* the drum pattern */
         uint32_t on = ((uint32_t)d->dm[v][s >> 3] >> (s & 7u)) & 1u, ac = ((uint32_t)d->dm[v][2u + (s >> 3)] >> (s & 7u)) & 1u, vel;
         if (!on || ((mute_mask >> (v + 1u)) & 1u)) continue;
         vel = (v == 0u ? (ac ? 92u : 72u) : v == 1u ? (ac ? 72u : 50u) : v == 2u ? (ac ? 58u : 40u) : v == 3u ? (ac ? 48u : 32u) : (ac ? 52u : 38u)) + (rnd8() & 7u);
         drum_hit(DRV[v], vel, (v == 0u ? 36u : 48u) + cur.root);
+        sc_pulse[v + 1u] = 255;
     }
     if ((bar_n & 3u) == 3u && s >= 12u && d->gfil && rnd8() < d->gfil) {    /* a fill at the end of every fourth bar: toms falling down the scale, a brush roll at the very end */
         if (s == 15u) drum_hit(DR_BRUSH, 56u + (rnd8() & 7u), 0);
@@ -1774,6 +1779,7 @@ static void model_switch(uint32_t m)            /* the sequencer goes on running
     else { cur_from_core(m == MODEL_LANES ? &lanes_cur.c : &drift_cur.c); cur_clean(); }
     mstep = 0xFFFFFFFFu;
     lanes_reset();
+    memset(sc_pulse, 0, sizeof sc_pulse);
     weights();
 }
 static void model_init(void)                    /* INIT ALL: the model that runs, as new */
@@ -2142,9 +2148,9 @@ static void draw_towers(void)
     cv_blit(0, 94);
 }
 
-static void draw_head(void)
+static uint16_t head_str(char *s)               /* the header's text, and its colour */
 {
-    char s[40], *p = s;
+    char *p = s;
     if (glob.model != MODEL_FORMATION) {
         if (glob.model == MODEL_LANES) { p = p_str(p, "LANES L"); p = p_num(p, (uint32_t)lanes_cur.sel % 6u + 1u); }
         else p = p_str(p, "DRIFT");
@@ -2161,8 +2167,7 @@ static void draw_head(void)
         }
         if (chain_on) p = p_str(p, " CHN");
         *p = 0;
-        draw_text_box(8, 2, 224, &FONT_S, s, C_A, 0);
-        return;
+        return C_A;
     }
     p = p_str(p, edit_sc ? "B " : "A ");
     p = p_str(p, cur.mode == MODE_ARP ? "ARP " : "SEQ ");
@@ -2176,7 +2181,13 @@ static void draw_head(void)
     if (cur.dr_on) p = p_str(p, " DR");
     if (auto_roll) p = p_str(p, " RND");
     *p = 0;
-    draw_text_box(8, 2, 224, &FONT_S, s, frozen ? pal[4] : edit_sc ? C_B : C_A, 0);
+    return frozen ? pal[4] : edit_sc ? C_B : C_A;
+}
+static void draw_head(void)
+{
+    char s[40];
+    uint16_t c = head_str(s);
+    draw_text_box(8, 2, 224, &FONT_S, s, c, 0);
 }
 
 static void draw_lanes(uint32_t part)           /* LANES: three lanes of sixteen steps, the lane picked marked at the left, the steps' brightness their velocity, a bar under the step each lane is on */
@@ -2727,6 +2738,7 @@ static uint32_t view_row(uint32_t i, row_t *r)  /* 0: no such row */
     case V_MODEL:
         if (i == 0) { setrow(r, "MODEL", -1, 1); setval_s(r, MODEL_NAME[glob.model % 4u]); return 1; }
         if (i == 1) { setrow(r, "PLAYS", -1, 0); setval_s(r, glob.model == MODEL_LANES ? "6 LANES" : glob.model == MODEL_DRIFT ? "GENERATORS" : "ARP + SEQ"); return 1; }
+        if (i == 2) { setrow(r, "SCREEN", -1, 0); setval_s(r, scenes_on ? "SCENES" : "PLAIN"); return 1; }
         return 0;
     case V_SCALE:
         if (i == 0) { setrow(r, "ROOT", -1, 0); setval_s(r, ROOT_NAME[cur.root % 12u]); return 1; }
@@ -3147,6 +3159,243 @@ static uint32_t sig_of(const void *p, uint32_t n)
 }
 
 /* one draw job a call: so a note due in the main loop never waits for more than one strip of the screen */
+/* ================================================================== 6b. scenes: LANES, DRIFT and FORMATION as full-screen pictures
+ * The performance screen is a picture the music draws: the steps are the scenery. A new frame every 60 ms, 60 rows at a call (as the idle screen does). FORMATION: a night sky,
+ * the eight steps as towers rising from the horizon (the crossfade moves the moon from A's side to B's), sparks leaving the tower that sounds. LANES: six ribbons, each lane's
+ * steps the beads on it (a bead rises with its velocity), the playhead a ring that runs along, a note a glow that fades. DRIFT: the acid line is the ridge of hills (a rest a
+ * valley, an accent a lit summit), the drums are constellations in the sky, a firefly runs along the ridge and a star flares when it sounds. */
+static uint32_t sc_frame, sc_hits;
+static int16_t sp_x[24], sp_y[24];
+static uint8_t sp_life[24], sp_vy[24];
+
+static void cv_disc(int32_t cx, int32_t cy, int32_t r, uint16_t c)
+{
+    int32_t dy;
+    for (dy = -r; dy <= r; dy++) {
+        int32_t dx = (int32_t)isqrt32((uint32_t)(r * r - dy * dy));
+        cv_rect(cx - dx, cy + dy, 2 * dx + 1, 1, c);
+    }
+}
+static int32_t sc_smooth(uint32_t t) { return (int32_t)(t * t * (765u - 2u * t) / 65025u); }        /* 0 .. 255 -> 0 .. 255, soft at both ends */
+static int32_t sc_interp(const int32_t *h, int32_t x)        /* the value at x of sixteen points 14 px apart from x = 12, joined softly */
+{
+    int32_t xf = (x - 12) * 256 / 14, k, t;
+    if (xf <= 0) return h[0];
+    k = xf >> 8;
+    if (k >= 15) return h[15];
+    t = sc_smooth((uint32_t)(xf & 255));
+    return h[k] + (h[k + 1] - h[k]) * t / 255;
+}
+static void ov_text(int32_t x, int32_t y, const char *s, uint16_t c)             /* text with a shadow: it stays readable over the picture */
+{
+    cv_text(x + 1, y + 1, &FONT_S, s, C_BLACK);
+    cv_text(x, y, &FONT_S, s, c);
+}
+static void scene_bg(uint16_t top, uint16_t bot)
+{
+    int32_t y;
+    for (y = 0; y < 240; y += 6) {
+        if (y + 6 + cv_oy <= 0 || y + cv_oy >= 60) continue;                    /* (only the bands in this strip) */
+        cv_rect(0, y, 240, 6, mixc(top, bot, (uint32_t)y * 255u / 239u));
+    }
+}
+static void scene_stars(uint32_t n, int32_t y1)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        int32_t x = (int32_t)((i * 97u + 13u) % 236u) + 2, y = 24 + (int32_t)((i * 53u + 7u) % (uint32_t)(y1 - 24));
+        uint32_t b = 50u + (sc_frame * 3u + i * 37u) % 100u;
+        cv_rect(x, y, (i % 5u) ? 1 : 2, (i % 5u) ? 1 : 2, dimc(C_WHITE, b));
+    }
+}
+
+static void scene_form(void)
+{
+    uint8_t pv[8];
+    uint32_t i, mp = cur.morph_pos, tmax = 0;
+    int32_t base = 192, mx, r;
+    tower_values(pv);
+    for (i = 0; i < 8u; i++) if (trail[i] > tmax) tmax = trail[i];
+    scene_stars(40, 120);
+    mx = 24 + (int32_t)mp * 192 / 255;                                          /* the moon: A's side to B's */
+    r = 11 + (int32_t)(tmax >> 6);
+    cv_disc(mx, 56, r + 9, dimc(col_mix, 26));
+    cv_disc(mx, 56, r + 4, dimc(col_mix, 58));
+    cv_disc(mx, 56, r, mixc(col_mix, C_WHITE, 110));
+    for (i = 0; i < 8u; i++) {
+        int32_t x = 8 + (int32_t)i * 28 + 2, h = 8 + (int32_t)pv[i] * 92 / 255, th = 8 + (int32_t)trail[i] * 92 / 255;
+        uint16_t lo = fxs.cmode == 0u ? pal[1] : dimc(col_mix, 80), hi = fxs.cmode == 0u ? pal[3] : fxs.cmode == 2u ? hue6(i) : mixc(col_mix, C_WHITE, 70);
+        uint16_t col = (mute_mask >> i) & 1u ? pal[1] : mixc(lo, hi, pv[i]);
+        uint32_t now = running && cstep == i;
+        if (now) cv_rect(x + 8, 24, 4, base - h - 27, dimc(hi, 40));          /* a beam up from the step that sounds */
+        if (th > h) cv_rect(x + 3, base - th, 14, th - h, dimc(hi, 70));       /* the afterglow above */
+        cv_rect(x, base - h, 20, h, col);
+        cv_rect(x + 3, base - h, 3, h, mixc(col, C_WHITE, 60));                /* a lit edge */
+        cv_rect(x, base - h - 3, 20, 3, now ? pal[4] : hi);
+        cv_rect(x, base + 3, 20, h / 5, dimc(col, 40));                        /* its reflection */
+        if (trail[i] > 10u) trail[i] = (uint8_t)(trail[i] - 10u); else trail[i] = 0;       /* (the afterglow fades: once a frame) */
+        if (trail[i] < pv[i] && !now) trail[i] = pv[i];
+    }
+    cv_rect(0, base, 240, 2, dimc(col_mix, 130));
+    for (i = 0; i < 24u; i++)
+        if (sp_life[i]) cv_rect(sp_x[i], sp_y[i], 2, 2, dimc(mixc(col_mix, C_WHITE, 140), 40u + sp_life[i] * 6u));
+}
+static void scene_lanes(void)
+{
+    uint32_t l, i;
+    for (i = 0; i < 4u; i++) cv_rect(12 + (int32_t)i * 56, 24, 1, 172, dimc(col_mix, 24));            /* the beats */
+    for (l = 0; l < 6u; l++) {
+        const lane_t *L = &lanes_cur.l[l];
+        uint32_t len = lane_len(l), tg = L->tgt & 7u, sel = l == (uint32_t)(lanes_cur.sel % 6u), muted = (mute_mask >> l) & 1u, pos = lane_pos[l];
+        int32_t base = 48 + (int32_t)l * 26, hh[16], x, px = 12, py = 0;
+        uint16_t col = muted ? pal[1] : tg == 0u ? C_A : tg == 7u ? C_B : hue6(l);
+        char lab[2] = {(char)('1' + l), 0};
+        for (i = 0; i < 16u; i++) {
+            uint32_t v = L->st[i] & 127u;
+            hh[i] = (i < len && v) ? 3 + (int32_t)v * 13 / 127 + ((running && pos == i) ? (int32_t)(sc_pulse[l] >> 5) : 0) : 0;
+        }
+        for (x = 12; x <= 222; x += 3) {                                         /* the ribbon: it rises where steps are on */
+            int32_t y = base - sc_interp(hh, x);
+            if (x > 12) { cv_line(px, py, x, y, col); cv_line(px, py + 1, x, y + 1, sel ? C_WHITE : dimc(col, 130)); if (sel) cv_line(px, py - 1, x, y - 1, col); }
+            px = x; py = y;
+        }
+        for (i = 0; i < 16u; i++) {
+            int32_t bx = 12 + (int32_t)i * 14, by = base - hh[i];
+            uint32_t v = L->st[i] & 127u, now = running && pos == i && i < len;
+            if (i >= len) continue;
+            if (now && sc_pulse[l]) cv_rect(bx - 8, by - 8, 17, 17, dimc(col, sc_pulse[l] / 3u));       /* the note's glow */
+            if (v) cv_rect(bx - 3, by - 3, 7, 7, col);
+            else cv_rect(bx - 1, base - 1, 3, 3, pal[1]);
+            if (now) { cv_rect(bx - 5, by - 5, 11, 1, pal[4]); cv_rect(bx - 5, by + 5, 11, 1, pal[4]); cv_rect(bx - 5, by - 5, 1, 11, pal[4]); cv_rect(bx + 5, by - 5, 1, 11, pal[4]); }
+        }
+        ov_text(0, base - 7, lab, sel ? pal[4] : dimc(col, 160));
+    }
+}
+static void scene_drift(void)
+{
+    const drift_t *d = &drift_cur;
+    uint32_t i, v, s = mstep & 15u;
+    int32_t hs[16], x, ry[16];
+    static const int8_t ROWY[5] = {118, 92, 76, 44, 60};                        /* kick, brush, rim, hat, open: where their stars are */
+    scene_stars(18, 40);
+    cv_disc(120, 92, 15 + (int32_t)(sc_pulse[1] / 20u), dimc(col_b, 55));       /* the sun: it swells with the kick */
+    cv_disc(120, 92, 9 + (int32_t)(sc_pulse[1] / 26u), mixc(col_b, C_WHITE, 120));
+    for (v = 0; v < 5u; v++) {
+        uint16_t col = ((mute_mask >> (v + 1u)) & 1u) ? pal[1] : v == 0u ? col_b : hue6(v + 1u);
+        for (i = 0; i < 16u; i++) {
+            int32_t sx = 12 + (int32_t)i * 14, sy = ROWY[v];
+            uint32_t on = ((uint32_t)d->dm[v][i >> 3] >> (i & 7u)) & 1u, ac = ((uint32_t)d->dm[v][2u + (i >> 3)] >> (i & 7u)) & 1u, fl = running && s == i && sc_pulse[v + 1u];
+            if (!on) { cv_rect(sx, sy, 1, 1, dimc(col, 70)); continue; }
+            if (fl) { cv_rect(sx - 5, sy + 1, 11, 1, mixc(col, C_WHITE, 160)); cv_rect(sx, sy - 4, 1, 9, mixc(col, C_WHITE, 160)); }
+            cv_rect(sx - (ac ? 2 : 1), sy - (ac ? 2 : 1), ac ? 5 : 3, ac ? 5 : 3, fl ? mixc(col, C_WHITE, 200) : col);
+        }
+    }
+    for (i = 0; i < 16u; i++) {                                                  /* the ridge: a note's degree is its height, a rest is a valley */
+        uint32_t a = d->acid[i];
+        hs[i] = (a & 0x40u) ? 20 + (int32_t)(a & 15u) * 3 : 6;
+    }
+    for (x = 0; x < 240; x += 2) {                                               /* the far hills drift slowly behind */
+        int32_t yb = 150 + ((sine((uint32_t)x * 11000000u + sc_frame * 3000000u) * 12) >> 15) + ((sine((uint32_t)x * 4000000u) * 16) >> 15);
+        cv_rect(x, yb, 2, 196 - yb, dimc(col_a, 22));
+    }
+    for (x = 0; x < 240; x += 2) {
+        int32_t yt = 196 - sc_interp(hs, x < 12 ? 12 : x > 222 ? 222 : x);
+        cv_rect(x, yt, 2, 196 - yt, dimc(col_a, 52));
+        cv_rect(x, yt - 1, 2, 3, col_a);
+    }
+    cv_rect(0, 196, 240, 44, dimc(col_a, 18));
+    for (i = 0; i < 16u; i++) ry[i] = 196 - hs[i];
+    for (i = 0; i < 16u; i++) {
+        uint32_t a = d->acid[i];
+        int32_t sx = 12 + (int32_t)i * 14;
+        if ((a & 0x40u) && (a & 0x10u)) { cv_rect(sx - 2, ry[i] - 6, 5, 5, pal[4]); cv_rect(sx, ry[i] - 11, 1, 4, dimc(pal[4], 180)); }      /* an accent: a lit summit */
+    }
+    if (running) {                                                               /* the firefly on the ridge */
+        int32_t fx = 12 + (int32_t)s * 14, fy = ry[s] - 9;
+        cv_rect(fx - 6, fy - 6, 13, 13, dimc(pal[4], 30u + sc_pulse[0] / 3u));
+        cv_rect(fx - 2, fy - 2, 5, 5, pal[4]);
+    }
+}
+static void scene_chrome(void)
+{
+    char s[40], *p;
+    uint32_t i, mp = cur.morph_pos;
+    int32_t hx = 24 + (int32_t)mp * 192 / 255 - 5;
+    uint16_t hc = head_str(s);
+    ov_text(8, 3, s, hc);
+    for (i = 0; i < 8u; i++) cv_rect(24 + (int32_t)i * 24, 200, 24, 3, dimc(mixc(C_A, C_B, i * 255u / 7u), 170));          /* the crossfade: A's colour to B's */
+    cv_rect(hx - 1, 194, 12, 13, C_BLACK);
+    cv_rect(hx, 195, 10, 11, pal[4]);
+    ov_text(6, 195, "A", edit_sc ? pal[1] : C_A);
+    ov_text(224, 195, "B", edit_sc ? C_B : pal[1]);
+    p = s;
+    if (fm1_ms < hud_until) {                                                    /* a message, in place of the foot */
+        p = p_str(p, hud_name); *p++ = ' '; p = p_str(p, hud_val); *p = 0;
+        ov_text(8, 209, s, hud_scn == 1u ? C_A : hud_scn == 2u ? C_B : pal[4]);
+    } else {
+        p = p_str(p, "OCT "); p = p_sig(p, cur.oct); p = p_str(p, "  "); p = p_str(p, THN);
+        if (xc_follow) p = p_str(p, "  EXT");
+        if (bt_state() == BT_READY) p = p_str(p, "  BT");
+        *p = 0;
+        ov_text(8, 209, s, GCOL(G_GLO));
+    }
+    p = s; p = p_str(p, "DEN "); p = p_pct(p, cur.density); p = p_str(p, "  SWG "); p = p_pct(p, cur.swing); *p = 0;
+    ov_text(8, 224, s, GCOL(G_HOME));
+    if (dsp_pct >= 60u && running) {
+        p = s; p = p_str(p, "DSP "); p = p_num(p, dsp_pct > 99u ? 99u : dsp_pct); *p++ = '%'; *p = 0;
+        ov_text(172, 224, s, dsp_pct >= 80u ? RGB(255, 70, 60) : RGB(255, 200, 60));
+    }
+}
+static void scene_tick(void)                    /* once a frame: what fades, what flies */
+{
+    uint32_t i;
+    sc_frame++;
+    for (i = 0; i < 8u; i++) sc_pulse[i] = sc_pulse[i] > 28u ? (uint8_t)(sc_pulse[i] - 28u) : 0u;
+    if (hit_n != sc_hits) {                                                      /* a note: a spark leaves the tower that sounds */
+        uint32_t n = hit_n - sc_hits, k;
+        sc_hits = hit_n;
+        if (n > 3u) n = 3u;
+        if (glob.model == MODEL_FORMATION)
+            for (k = 0; k < n; k++)
+                for (i = 0; i < 24u; i++)
+                    if (!sp_life[i]) {
+                        uint8_t pv[8];
+                        tower_values(pv);
+                        sp_x[i] = (int16_t)(8 + (int32_t)(cstep & 7u) * 28 + 12 + (int32_t)(rnd32() % 13u) - 6);
+                        sp_y[i] = (int16_t)(192 - (8 + (int32_t)pv[cstep & 7u] * 92 / 255) - 6);
+                        sp_vy[i] = (uint8_t)(2u + rnd32() % 3u); sp_life[i] = 28;
+                        break;
+                    }
+    }
+    for (i = 0; i < 24u; i++)
+        if (sp_life[i]) { sp_life[i]--; sp_y[i] = (int16_t)(sp_y[i] - sp_vy[i]); sp_x[i] = (int16_t)(sp_x[i] + (int32_t)(rnd32() % 3u) - 1); }
+}
+static void scene_strip(uint32_t strip)
+{
+    uint32_t y0 = strip * 60u;
+    cv_begin(240, 60, C_BLACK);
+    cv_oy = -(int32_t)y0;
+    if (glob.model == MODEL_LANES) scene_bg(dimc(col_mix, 20), dimc(col_b, 40));
+    else if (glob.model == MODEL_DRIFT) scene_bg(dimc(col_b, 16), dimc(col_a, 58));
+    else scene_bg(dimc(col_a, 14), dimc(col_mix, 52));
+    if (glob.model == MODEL_LANES) scene_lanes();
+    else if (glob.model == MODEL_DRIFT) scene_drift();
+    else scene_form();
+    scene_chrome();
+    cv_oy = 0;
+    cv_blit(0, y0);
+}
+static void scene_job(void)                     /* one call, one strip; a new frame every 60 ms */
+{
+    static uint32_t frame_t, strip = 4;
+    if (strip >= 4u) {
+        if (fm1_ms - frame_t < 60u) return;
+        frame_t = fm1_ms; scene_tick(); strip = 0;
+    }
+    scene_strip(strip);
+    strip++;
+}
+
 static void trans_on(uint32_t tf) { cv_ox = tr_dir * (int32_t)TR_OX[tf > 4u ? 4u : tf]; cv_dim = TR_DIM[tf > 4u ? 4u : tf]; }
 static void trans_off(void) { cv_ox = 0; cv_dim = 255; }
 static void draw_tick(void)
@@ -3173,6 +3422,7 @@ static void draw_tick(void)
         return;
     }
     if (view == V_IDLE) { form_job(0); return; }
+    if (view == V_PERF && scenes_on) { scene_job(); return; }                   /* the picture is the performance screen */
     if (view == V_PERF || view == V_PAGE) {
         uint32_t m = sig_of(&cur.morph_pos, 1) ^ ((uint32_t)edit_sc << 8) ^ ((uint32_t)mute_mask << 12) ^ sig_of(cur.lfo_rate, 12) ^ ((uint32_t)glob.theme << 20);
         uint32_t f = sig_of(&cur.density, 2) ^ ((uint32_t)cur.oct << 16) ^ ((uint32_t)glob.theme << 24);
@@ -3862,6 +4112,7 @@ static void app_step(void)                      /* one pass of the main loop (a 
             tr_t0 = fm1_ms;
             if (tr_view == V_MODEL) {
                 if (e2) { model_switch((uint32_t)clampi((int32_t)glob.model + dr[0], MODEL_FORMATION, MODEL_DRIFT)); dirty = 1; t_change = fm1_ms; }
+                if (e3) { scenes_on = dr[1] > 0 ? 1u : 0u; view_drawn = 255; }
             } else if (tr_view == V_SCALE) {
                 if (e2) cur.root = (uint8_t)clampi((int32_t)cur.root + dr[0], 0, 11);
                 if (e3) cur.scale = (uint8_t)clampi((int32_t)cur.scale + dr[1], 0, 9);
