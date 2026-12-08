@@ -243,7 +243,7 @@ As before.
 * The dials (HOME / SEQ pages): NOTES, ACCENT, SLIDE, RANGE, PEDAL for the acid; STYLE, HITS, FILLS for the drums. They shape the next new pattern; a new STYLE makes new drums at once (next bar).
 
 ### Scenes (the new look of the performance screens)
-The performance screen of each model is now a full-screen picture that the music draws, a new frame every 60 ms. The steps are the scenery.
+The performance screen of each model is now a full-screen picture that the music draws, a new frame every 60 ms. The steps are the scenery. Each model has a painted backdrop (soft gradients, haze, glow: drawn by `tools/gen_backdrops.py` and kept in `firmware/gen/backdrops.h`, 29 KB each, 16 tones) that is coloured by the theme and tinted by the crossfade; the steps and notes are light added on top of it. To change a backdrop, edit the script and run it (needs numpy and scipy); the header is committed, so a build does not run it.
 * **FORMATION**: a night sky, the eight steps as towers (their height the step level), the moon moving from A's side to B's as you crossfade, sparks leaving the tower that sounds.
 * **LANES**: six ribbons, one per lane. A step that is on is a bead and lifts the ribbon (higher for a harder step); a ring runs along each lane and a note flares a glow. The lane picked is drawn thicker and its number lit.
 * **DRIFT**: the acid line is a ridge of hills (a rest a valley, an accent a lit summit) with a firefly running along it. The drums are constellations: hats, open hats, rims and brushes each have a row of stars at the steps that sound, and the kick makes the sun swell.
