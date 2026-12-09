@@ -69,6 +69,8 @@ jobs:
         run: |
           sh tests/run_host.sh tests/look.txt > look.log && [ "$(ls build/host/*.png | wc -l)" -ge 12 ]
           sh tests/run_host.sh tests/modes.txt > modes.log
+      - name: Host-mode test of the scenes (the three performance screens as pictures)
+        run: sh tests/run_host.sh tests/scenes.txt > scenes.log && [ "$(ls build/host/*.png | wc -l)" -ge 7 ]
       - name: Browser emulator (the firmware compiled to WebAssembly, then tested in Node)
         continue-on-error: true
         run: |
